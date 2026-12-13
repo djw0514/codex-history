@@ -1,5 +1,6 @@
 """Start Codex in its own Windows console. Pass arguments without a shell."""
 
+import ctypes
 import os
 from pathlib import Path
 import subprocess
@@ -34,7 +35,7 @@ def codex_args(ident, folder):
 
 
 def new_console(ident, folder):
-    codex_args(ident, folder)  # Report invalid inputs before opening a new window.
+    command = codex_args(ident, folder)
     env = os.environ.copy()
     # The terminal starts in the user profile. Resolve a relative CODEX_HOME before changing cwd.
     if "CODEX_HOME" in env:
@@ -42,6 +43,16 @@ def new_console(ident, folder):
     # The new console is interactive even if the parent ran in a non-TTY shell.
     if env.get("TERM", "").strip().lower() == "dumb":
         env.pop("TERM")
+    if getattr(sys, "frozen", False):
+        # Do not let external Node/Codex load DLLs from the bundled Python runtime.
+        set_dll_path = ctypes.windll.kernel32.SetDllDirectoryW
+        set_dll_path(None)
+        try:
+            return subprocess.Popen(
+                command, cwd=Path.home(), env=env, creationflags=subprocess.CREATE_NEW_CONSOLE
+            )
+        finally:
+            set_dll_path(sys._MEIPASS)
     return subprocess.Popen(
         [
             str(Path(sys.executable).with_name("python.exe")),

@@ -2,7 +2,13 @@
 
 在 Windows 上浏览同一份本地 Codex 数据目录里、由不同账号创建的会话。选择一条记录即可预览文字消息，也可以复制恢复命令，或在独立终端中按会话 ID 继续。
 
-## 运行
+## 下载安装包
+
+在 [GitHub Releases](https://github.com/djw0514/codex-history/releases/latest) 选择 Windows x64 文件。安装版 `.msi` 会在桌面和开始菜单添加 **Codex History**，可通过 Windows 设置卸载。免安装版 `.exe` 可直接运行。两个版本均不需要系统 Python。程序未签名，请从本仓库下载，并用 `Get-FileHash` 对照 `SHA256SUMS.txt`。
+
+继续会话需要已安装且已登录的 Codex CLI。下文的 Python 安装和运行步骤仅适用于源码版。
+
+## 从源码运行
 
 需要 Windows、带 Tkinter 和 SQLite 的 Python 3.10 或更高版本。应用只用 Python 标准库。继续会话还需要可从 PATH 找到的 Codex CLI，支持独立的 `codex.exe` 或 Windows 上的标准 npm 安装。
 
@@ -55,3 +61,17 @@ python -I -B .
 ```powershell
 python -B -m unittest discover -s tests -v
 ```
+
+## 构建 Windows 发行包
+
+使用官方 64 位 CPython 3.12（需包含 Tk 和 msilib），在干净的虚拟环境里运行以下命令。
+
+```powershell
+python -m pip install --only-binary=:all: PyInstaller==6.22.3
+python -B -m unittest discover -s tests -v
+python -B scripts/build_exe.py
+python -B scripts/build_msi.py
+.\scripts\verify_msi.ps1
+```
+
+生成文件在 `dist/`，构建和验证中间文件在 `build/`。验证脚本使用 Windows Installer 的管理解包模式，核对 MSI 中的程序与免安装版是否一致，不向系统注册应用。发布工作流由版本标签触发，标签需与 `scripts/build_exe.py` 中的版本一致，例如 `v1.0.0`。

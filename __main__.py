@@ -4,6 +4,21 @@ import sys
 
 
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        # Verify the packaged Tcl/Tk and SQLite libraries without opening any user data.
+        import sqlite3
+        from contextlib import closing
+        from codex_history import ui
+
+        root = ui.tk.Tk()
+        root.withdraw()
+        try:
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.execute("SELECT 1").fetchone()
+            root.update()
+        finally:
+            root.destroy()
+        return 0
     if sys.argv[1:] == ["--help"]:
         print("Codex History | python -I -B .")
         return 0

@@ -155,6 +155,22 @@ class LocalHistoryTests(unittest.TestCase):
                     self.assertEqual(os.environ["TERM"], term)
                     self.assertFalse(kwargs.get("shell", False))
 
+    def test_packaged_launch_needs_no_system_python(self):
+        with patch.object(terminal.sys, "frozen", True, create=True), patch.object(
+            terminal.sys, "_MEIPASS", "bundle", create=True
+        ), patch.object(terminal, "find_cli", return_value=["codex.exe"]), patch(
+            "subprocess.Popen"
+        ) as spawn, patch.object(
+            terminal.ctypes, "windll"
+        ) as dll:
+            terminal.new_console(self.ids[0], self.home)
+            args, kwargs = spawn.call_args
+            self.assertEqual(
+                args[0], ["codex.exe", "resume", "--no-daemon", "-C", str(self.home), self.ids[0]]
+            )
+            self.assertEqual(kwargs["creationflags"], terminal.subprocess.CREATE_NEW_CONSOLE)
+            dll.kernel32.SetDllDirectoryW.assert_called_with("bundle")
+
     def test_find_npm_cli(self):
         mock_root = Path("C:/programs")
         js = mock_root / "node_modules/@openai/codex/bin/codex.js"

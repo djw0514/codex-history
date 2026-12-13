@@ -195,6 +195,7 @@ class Browser:
         try:
             self.data = sessions()
         except (OSError, sqlite3.Error) as err:
+            self.data = {}
             messagebox.showerror("未能读取本机索引", str(err), parent=self.root)
         accounts = sorted(set(v["account"] for v in self.data.values()))
         self.acct["values"] = [ALL] + accounts
@@ -212,6 +213,7 @@ class Browser:
     def reset(self):
         self.kind.current(0)
         self.acct.current(0)
+        self.deep.set(False)
         self.term.set("")
         self.filter()
 
@@ -242,7 +244,7 @@ class Browser:
                 "",
                 "end",
                 iid=ident,
-                values=(r["when"][5:], r["title"][:140], r["account"]),
+                values=(r["when"][-11:], r["title"][:140], r["account"]),
                 tags=("even",) if count % 2 else (),
             )
             count += 1

@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .storage import UID
+from .storage import UID, codex_home
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -36,6 +36,9 @@ def codex_args(ident, folder):
 def new_console(ident, folder):
     codex_args(ident, folder)  # Report invalid inputs before opening a new window.
     env = os.environ.copy()
+    # The terminal starts in the user profile. Resolve a relative CODEX_HOME before changing cwd.
+    if "CODEX_HOME" in env:
+        env["CODEX_HOME"] = str(codex_home())
     # The new console is interactive even if the parent ran in a non-TTY shell.
     if env.get("TERM", "").strip().lower() == "dumb":
         env.pop("TERM")

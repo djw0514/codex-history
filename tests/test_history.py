@@ -85,6 +85,48 @@ class LocalHistoryTests(unittest.TestCase):
         self.assertEqual(storage.search_bodies("ANSWER2"), {self.ids[2]})
         self.assertEqual(storage.search_bodies("hidden"), set())
 
+    def test_unreadable_messages_do_not_hide_other_matches(self):
+        db = sqlite3.connect(self.home / "thread_history_1.sqlite")
+        try:
+            with db:
+                for i, raw in enumerate(
+                    (
+                        "{",
+                        '{"type":"agentMessage","text":null}',
+                        '{"type":"userMessage","content":[null]}',
+                    )
+                ):
+                    db.execute(
+                        "INSERT INTO thread_items VALUES(?,?,?,?)",
+                        (self.ids[0], raw, "userMessage", -3 + i),
+                    )
+        finally:
+            db.close()
+        self.assertEqual(storage.search_bodies("answer3"), {self.ids[3]})
+        preview = list(storage.messages(self.ids[0]))
+        self.assertEqual(preview[-1], ("Codex", "answer0"))
+        self.assertEqual(preview[0][0], "提示")
+
+    def test_unusable_timestamp_keeps_the_thread(self):
+        db = sqlite3.connect(self.home / "state_5.sqlite")
+        try:
+            with db:
+                db.execute("UPDATE threads SET updated_at=NULL WHERE id=?", (self.ids[0],))
+                db.execute("UPDATE threads SET updated_at=? WHERE id=?", (10**18, self.ids[1]))
+        finally:
+            db.close()
+        records = storage.sessions()
+        self.assertEqual(len(records), 4)
+        for key in self.ids[:2]:
+            self.assertEqual(records[key]["when"], "时间未知")
+
+    def test_relative_codex_home_survives_new_console(self):
+        with patch.dict(os.environ, CODEX_HOME="relative-home"), patch.object(
+            terminal, "find_cli", return_value=["fake.exe"]
+        ), patch("subprocess.Popen") as spawn:
+            terminal.new_console(self.ids[0], self.home)
+            self.assertEqual(spawn.call_args.kwargs["env"]["CODEX_HOME"], str(storage.codex_home()))
+
     def test_missing_database(self):
         with self.assertRaises(FileNotFoundError), storage.read_db("unknown"):
             pass
@@ -179,6 +221,16 @@ class LocalHistoryTests(unittest.TestCase):
             win.reload()
             root.update()
             self.assertEqual(win.current, self.ids[3])
+            self.assertFalse(win.deep.get())
+            with patch("codex_history.ui.sessions", side_effect=sqlite3.OperationalError), patch(
+                "tkinter.messagebox.showerror"
+            ) as alert:
+                win.reload()
+                root.update()
+                alert.assert_called_once()
+                self.assertEqual(win.tree.get_children(), ())
+                self.assertIsNone(win.current)
+                self.assertEqual(str(win.launch["state"]), "disabled")
             self.assertEqual(errors, [])
 
 

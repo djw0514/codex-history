@@ -54,7 +54,7 @@ def sessions():
     labels, records = {}, {}
     for r in items:
         ident = r["id"]
-        if not UID.fullmatch(ident):
+        if not isinstance(ident, str) or not UID.fullmatch(ident):
             continue
         owner = (r["creator_account_id"], r["creator_user_id"])
         account = labels.setdefault(owner, f"账号 {len(labels)+1}") if any(owner) else "早期记录"
@@ -63,7 +63,11 @@ def sessions():
         if r["archived"]:
             title = "［已归档］" + title
         cwd = (r["cwd"] or "").removeprefix("\\\\?\\")
-        when = datetime.fromtimestamp(r["updated_at"]).strftime("%Y-%m-%d %H:%M")
+        try:
+            updated = int(r["updated_at"])
+            when = datetime.fromtimestamp(updated).strftime("%Y-%m-%d %H:%M")
+        except (TypeError, ValueError, OverflowError, OSError):
+            updated, when = -1, "时间未知"
         records[ident] = dict(
             id=ident,
             kind=kind,
@@ -72,7 +76,7 @@ def sessions():
             cwd=cwd,
             when=when,
             archived=r["archived"],
-            updated=r["updated_at"],
+            updated=updated,
             search=" ".join(
                 (title, clean(r["first_msg"]), ident, cwd, when, kind, account)
             ).casefold(),
@@ -80,13 +84,27 @@ def sessions():
     return dict(sorted(records.items(), key=lambda e: e[1]["updated"], reverse=True))
 
 
-def unpack(item):
-    if item["type"] == "agentMessage":
-        return "Codex", item.get("text", "")
+def decode_message(raw):
+    """Keep malformed items local to their row so later messages remain accessible."""
+    try:
+        item = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(item, dict):
+        return None
+    if item.get("type") == "agentMessage":
+        text = item.get("text")
+        return ("Codex", text) if isinstance(text, str) else None
+    if item.get("type") != "userMessage" or not isinstance(item.get("content"), list):
+        return None
     parts = []
-    for c in item.get("content", []):
+    for c in item["content"]:
+        if not isinstance(c, dict):
+            return None
         if c.get("type") == "text":
-            parts.append(c.get("text", ""))
+            if not isinstance(c.get("text"), str):
+                return None
+            parts.append(c["text"])
         elif c.get("type") in ("image", "localImage"):
             parts.append("［图片附件］")
         else:
@@ -101,7 +119,7 @@ def messages(ident):
             AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal""",
             (ident,),
         ):
-            who, body = unpack(json.loads(row[0]))
+            who, body = decode_message(row[0]) or ("提示", "此条消息无法解析，已跳过。")
             if body.strip():
                 yield who, body.strip()
 
@@ -115,6 +133,9 @@ def search_bodies(needle):
             """SELECT thread_id, item_json FROM thread_items
             WHERE item_type IN ('userMessage','agentMessage')"""
         ):
-            if key not in found and needle in unpack(json.loads(raw))[1].casefold():
+            if key in found:
+                continue
+            message = decode_message(raw)
+            if message and needle in message[1].casefold():
                 found.add(key)
     return found

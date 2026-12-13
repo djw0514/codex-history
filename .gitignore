@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.coverage
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Editor and Windows files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.lnk
+*.bak
+*.log
+
+# Local session data and secrets
+.codex/
+sessions/
+archived_sessions/
+auth*.json
+config.toml
+*.jsonl
+*.sqlite*
+*.db
+*.db-*
+.env
+.env.*

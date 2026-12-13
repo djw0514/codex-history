@@ -28,7 +28,8 @@ jobs:
       - name: Run tests
         run: python -B -m unittest discover -s tests -v
       - name: Install build tool
-        run: python -m pip install --only-binary=:all: PyInstaller==6.22.3
+        run: |
+          python -m pip install --only-binary=:all: PyInstaller==6.22.3
       - name: Build and test portable executable
         run: python -B scripts/build_exe.py
       - name: Build installer and hashes

@@ -1,7 +1,8 @@
 # Extract an administrative image without installing the app or changing shortcuts.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$dist = Join-Path $root 'dist'
+$dist = & python -B -c "import sys; sys.path.insert(0,sys.argv[1]); from build_exe import DIST; print(DIST)" $PSScriptRoot
+if ($LASTEXITCODE -ne 0 -or !$dist) { throw 'Could not determine the distribution directory' }
 $msi = @(Get-ChildItem -LiteralPath $dist -File -Filter '*.msi')
 if ($msi.Count -ne 1) { throw 'Expected one installer' }
 $exe = [IO.Path]::ChangeExtension($msi[0].FullName, '.exe')

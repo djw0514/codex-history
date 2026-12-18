@@ -1,0 +1,488 @@
+"""Account management and explicit text review before a handoff."""
+
+from collections import deque
+from pathlib import Path
+import threading
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, simpledialog
+
+from .accounts import cancellable_login, change_login, inspect_account
+from .continuity import transcript, summarize, last_rounds, trim, estimate, validate_text, budget
+from .details import inspect_items
+from .theme import apply_theme, BG, FG, SUB, KEY, FONT, LINE, SOFT, MUTED, style_color
+from .widgets import Action, Scrollbar, divider
+from .storage import preview
+
+
+def button(frame, label, command, primary=False):
+    return Action(frame, label, command, "primary" if primary else "outline")
+
+
+def modal(root, title):
+    win = tk.Toplevel(root, bg=BG)
+    win.title(title)
+    win.transient(root)
+
+    def position(event):
+        if event.widget != win or getattr(win, "placed_once", False):
+            return
+        win.placed_once = True
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        if root.winfo_viewable():
+            x = root.winfo_rootx() + (root.winfo_width()-w)//2
+            y = root.winfo_rooty() + (root.winfo_height()-h)//2
+            win.geometry(f"+{max(0, x)}+{max(32, y)}")
+
+    win.bind("<Map>", position, add="+")
+    win.grab_set()
+    return win
+
+
+class AccountManager:
+    def __init__(self, app):
+        self.app = app
+        self.registry = app.registry
+        self.win = modal(app.root, "管理账号与历史来源")
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.busy = False
+        self.cancel = threading.Event()
+        self.app.manager = self
+        top = tk.Frame(self.win, bg=BG)
+        top.pack(fill="x", padx=16, pady=14)
+        tk.Label(top, text="账号与历史来源", bg=BG, fg=FG, font=(FONT, 14, "bold")).pack(side="left")
+        button(top, "＋ 添加账号", self.add, True).pack(side="right")
+        button(top, "接入历史目录", self.attach).pack(side="right", padx=8)
+        button(top, "恢复账号", self.restore).pack(side="right")
+        button(top, "扫描目录", self.scan).pack(side="right", padx=8)
+        box = tk.Frame(self.win, bg="white")
+        box.pack(fill="both", expand=True, padx=16)
+        self.tree = ttk.Treeview(box, columns=("name", "type", "state", "time"),
+                                 show="headings", selectmode="browse", height=5)
+        for col, label, width in (("name", "名称", 180), ("type", "用途", 105),
+                                  ("state", "登录状态与额度", 395), ("time", "最近检查", 128)):
+            self.tree.heading(col, text=label, anchor="w")
+            self.tree.column(col, width=app.px(width), anchor="w")
+        scroll = Scrollbar(box, command=self.tree.yview)
+        scroll.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self.select)
+        self.detail = tk.Label(self.win, bg=BG, fg=SUB, justify="left", anchor="w",
+                               wraplength=app.px(640), font=(FONT, 10))
+        self.detail.pack(fill="x", padx=18, pady=(8, 3))
+        summary = tk.Frame(self.win, bg="white")
+        summary.pack(fill="both", expand=True, padx=16, pady=(4, 12))
+        self.usage = tk.Text(summary, height=5, width=1, bg="white", fg=FG, wrap="word",
+                             relief="flat", font=(FONT, 10), padx=14, pady=10, spacing3=4)
+        track = Scrollbar(summary, command=self.usage.yview)
+        self.usage.configure(yscrollcommand=track.set)
+        track.pack(side="right", fill="y")
+        self.usage.pack(fill="both", expand=True)
+        bar = tk.Frame(self.win, bg=BG)
+        bar.pack(fill="x", padx=16, pady=(0, 14))
+        self.actions = {}
+        for label, func in (("切换使用", self.use), ("检查登录", self.check),
+                            ("登录", self.login), ("退出登录", self.logout),
+                            ("改名", self.rename), ("移除", self.remove)):
+            self.actions[label] = button(bar, label, func, label == "切换使用")
+            self.actions[label].pack(side="left", padx=(0, 6))
+        button(bar, "完成", self.close).pack(side="right")
+        self.cancel_btn = button(bar, "取消登录", self.cancel.set)
+        button(bar, "全部检查", self.app.check_all).pack(side="right", padx=6)
+        apply_theme(self.win, self.registry.prefs["dark"])
+        self.refresh(self.registry.current.key)
+
+    def close(self):
+        if not self.busy:
+            self.app.manager = None
+            self.win.destroy()
+
+    def refresh(self, key):
+        self.tree.delete(*self.tree.get_children())
+        kinds = {"default": "已有 CLI", "managed": "独立账号", "history": "仅查看", "archive": "只读备份"}
+        for p in self.registry.sources:
+            state = self.app.status_for(p) if p.runnable else "只读，不管理登录"
+            name = ("✓  " if p == self.registry.current else "") + p.name
+            self.tree.insert("", "end", iid=p.key, values=(name, kinds[p.kind], state,
+                                                           self.app.checked.get(p.key, "—")))
+        self.tree.selection_set(key)
+        self.tree.see(key)
+        self.select()
+
+    @property
+    def selected(self):
+        keys = self.tree.selection()
+        return self.registry.profiles.get(keys[0]) if keys else None
+
+    def select(self, *_):
+        p = self.selected
+        if not p or self.busy:
+            return
+        tips = {
+            "default": "默认目录可用于继续原会话。请在原 CLI 中管理它的登录。",
+            "managed": "每个账号独立登录。退出登录会保留记录，移除也不会删除目录。",
+            "archive": "恢复的只读副本。可导出文字或在新会话接手项目。",
+            "history": "仅汇总本地历史。选中会话后可用其他已登录账号接手项目。",
+        }
+        self.detail.config(text=f"{p.home}\n{tips[p.kind]}")
+        self.usage.config(state="normal")
+        self.usage.delete("1.0", "end")
+        info = self.app.identities.get(p.key)
+        desc = self.app.status_for(p) + "    " + self.app.checked.get(p.key, "")
+        if info:
+            desc += "\n" + info.quota.detail
+        self.usage.insert("1.0", desc if p.runnable else "只读来源不检查登录状态。")
+        self.usage.config(state="disabled")
+        for label, control in self.actions.items():
+            enabled = {"切换使用": p.runnable, "检查登录": p.runnable,
+                       "登录": p.managed, "退出登录": p.managed,
+                       "改名": p != self.registry.default, "移除": p != self.registry.default}
+            control.config(state="normal" if enabled[label] else "disabled")
+
+    def mutate(self, operation):
+        try:
+            profile = operation()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("账号设置未保存", str(exc), parent=self.win)
+            return None
+        self.app.update_profiles()
+        self.app.reload()
+        if self.app.live:
+            self.app.background(self.registry.discover, self.app.show_retained)
+        self.refresh(profile.key if profile else self.registry.current.key)
+        return profile
+
+    def add(self):
+        if self.busy:
+            return
+        name = simpledialog.askstring("添加 ChatGPT 账号", "给账号取个本机名称，例如「个人」。\n"
+                                     "接下来将在浏览器中使用 Codex 官方登录，请核对账号。", parent=self.win)
+        if name is not None:
+            p = self.mutate(lambda: self.registry.create(name))
+            if p:
+                self.run(p, True)
+
+    def attach(self):
+        if self.busy:
+            return
+        folder = filedialog.askdirectory(parent=self.win, title="选择已有 Codex 数据目录或数据库目录",
+                                         mustexist=True)
+        if not folder:
+            return
+        name = simpledialog.askstring("接入历史目录", "历史来源名称（仅查看）",
+                                      initialvalue=Path(folder).name, parent=self.win)
+        if name is not None:
+            self.mutate(lambda: self.registry.attach(name, folder))
+
+    def restore(self):
+        self.discover(None)
+
+    def scan(self):
+        parent = filedialog.askdirectory(parent=self.win, mustexist=True,
+                                         title="扫描此目录的一级子目录及其中的 .codex")
+        if parent:
+            self.discover(parent)
+
+    def discover(self, parent):
+        if self.busy:
+            return
+        try:
+            paths = self.registry.discover(parent)
+        except OSError as exc:
+            messagebox.showerror("无法扫描", str(exc), parent=self.win)
+            return
+        if not paths:
+            messagebox.showinfo("扫描完成", "没有发现尚未接入的数据目录。", parent=self.win)
+            return
+        dlg = modal(self.win, "选择只读来源" if parent else "恢复保留在本机的独立账号")
+        tk.Label(dlg, text="仅恢复自己信任的本机目录。登录状态将通过官方 CLI 检查。",
+                 bg=BG, fg=SUB).pack(pady=10)
+        choices = tk.Listbox(dlg, width=90, height=10, exportselection=False, font=(FONT, 10))
+        choices.pack(padx=12, fill="both", expand=True)
+        for path in paths:
+            choices.insert("end", str(path))
+        choices.selection_set(0)
+        def choose():
+            if not choices.curselection():
+                return
+            path = paths[choices.curselection()[0]]
+            name = simpledialog.askstring("本机别名", "输入账号或来源名称",
+                                          initialvalue=path.name[:14], parent=dlg)
+            if not name:
+                return
+            dlg.destroy()
+            if parent:
+                self.mutate(lambda: self.registry.attach(name, path))
+            else:
+                profile = self.mutate(lambda: self.registry.restore_profile(path.name, name))
+                if profile:
+                    self.run(profile, None)
+        button(dlg, "确认接入", choose, True).pack(pady=12)
+        apply_theme(dlg, self.registry.prefs["dark"])
+        self.win.wait_window(dlg)
+        self.win.grab_set()
+
+    def use(self):
+        p = self.selected
+        if p and p.runnable and not self.busy:
+            self.mutate(lambda: self.registry.select(p.key))
+            if self.registry.active == p.key:
+                self.close()
+                if self.app.live:
+                    self.app.probe(p)
+
+    def check(self):
+        if self.selected and not self.busy:
+            self.run(self.selected, None)
+
+    def login(self):
+        p = self.selected
+        if p and not self.busy and messagebox.askokcancel(
+            "登录 ChatGPT", f"在「{p.name}」中登录会更新此目录的身份。请先结束它的运行中任务。\n"
+            "若要保留当前登录并添加其他账号，请改用“添加账号”。", parent=self.win, default="cancel"
+        ):
+            self.run(p, True)
+
+    def logout(self):
+        p = self.selected
+        if p and not self.busy and messagebox.askokcancel(
+            "退出登录", f"将退出「{p.name}」的登录。使用此目录的终端可能中断，历史记录会保留。",
+            parent=self.win, default="cancel"
+        ):
+            self.run(p, False)
+
+    def run(self, p, login):
+        self.busy = True
+        self.cancel.clear()
+        self.app.invalidate(p.key)
+        if login:
+            self.cancel_btn.pack(side="right")
+        for control in self.actions.values():
+            control.config(state="disabled")
+        info = {None: "正在核对登录状态…", True: "请在浏览器核对登录账号，5 分钟后超时。",
+                False: "正在退出登录…"}
+        self.detail.config(text=p.name + "　" + info[login])
+
+        def work():
+            if login is not None:
+                with cancellable_login(self.cancel):
+                    change_login(p, login)
+            return inspect_account(p)
+
+        def done(identity, error):
+            self.busy = False
+            self.cancel_btn.pack_forget()
+            self.app.record_status(p, identity, error)
+            duplicates = [other.name for key, other in self.registry.profiles.items()
+                          if key != p.key and identity and key in self.app.identities
+                          and identity.same_person(self.app.identities[key])]
+            if duplicates and login:
+                messagebox.showwarning("可能重复登录", "同一用户也出现在 " + "、".join(duplicates)
+                                       + "。请核对工作区，未自动切换。", parent=self.win)
+            elif login and identity and identity.method == "chatgpt":
+                try:
+                    self.registry.select(p.key)
+                except (OSError, ValueError) as exc:
+                    error = exc
+            self.app.update_profiles()
+            self.refresh(p.key)
+            if error:
+                messagebox.showerror("未能完成操作", str(error), parent=self.win)
+            elif login and not identity.method:
+                messagebox.showwarning("未登录", "暂未检测到登录，请重新检查。", parent=self.win)
+
+        self.app.background(work, done)
+
+    def rename(self):
+        p = self.selected
+        if p and not self.busy:
+            name = simpledialog.askstring("改名", "本机显示名称", initialvalue=p.name, parent=self.win)
+            if name is not None:
+                self.mutate(lambda: self.registry.rename(p.key, name))
+                self.refresh(p.key)
+
+    def remove(self):
+        p = self.selected
+        if p and not self.busy and messagebox.askokcancel(
+            "移除来源", f"从列表移除「{p.name}」及其交接关联？\n\n{p.home}\n\n"
+            "本机文件会保留，此操作不会退出登录。如需退出，请先点“退出登录”。",
+            parent=self.win, default="cancel",
+        ):
+            self.mutate(lambda: self.registry.remove(p.key))
+
+
+def excerpt(record):
+    """Brief, explicitly requested verbatim excerpts. No model calls or automatic summaries."""
+    parts = deque(maxlen=4)
+    for who, body in preview(record):
+        if who in ("你", "Codex"):
+            parts.append(who + "\n" + (body[:2400] + " …〔节选〕" if len(body) > 2400 else body))
+    return "\n\n".join(parts)
+
+
+def review_handoff(app, record, folder, target, identity, selection, initial=""):
+    win = modal(app.root, "接手项目 · 审阅后再创建会话")
+    result = None
+    holder = {}
+    running = False
+    px = app.px
+    pad = px(20)
+    header = tk.Frame(win, bg="white")
+    header.pack(fill="x")
+    route = tk.Frame(header, bg="white")
+    route.pack(fill="x", padx=pad, pady=(px(15), px(7)))
+    tk.Label(route, text="接手项目", bg="white", fg=FG, font=(FONT, 14, "bold")).pack(side="left")
+    tk.Label(route, text=f"{record['profile'].name}   →   {target.name}", bg=SOFT,
+             fg=KEY, font=(FONT, 10, "bold"), padx=px(10), pady=px(4)).pack(side="left", padx=px(14))
+    info = (f"来源会话　{record['title'][:60]}\n目标身份　{identity.label}    ·    模型 {identity.model or '暂不可用'}\n"
+            f"项目目录　{folder}")
+    tk.Label(header, text=info, bg="white", fg=SUB, font=(FONT, 10), justify="left",
+             wraplength=px(745)).pack(anchor="w", padx=pad, pady=(0, px(13)))
+    divider(win)
+    bar = tk.Frame(win, bg=BG)
+    bar.pack(fill="x", padx=pad, pady=(px(14), px(9)))
+    tk.Label(bar, text="带入内容", font=(FONT, 10, "bold"), bg=BG, fg=FG).pack(side="left", padx=(0, 10))
+    options = tk.Frame(win, bg=BG)
+    options.pack(fill="x", padx=pad, pady=(0, px(6)))
+    tk.Label(options, text="交接预览", font=(FONT, 10, "bold"), bg=BG, fg=FG).pack(side="left", padx=(0, 9))
+    actions = tk.Frame(win, bg=BG)
+    actions.pack(side="bottom", fill="x", padx=pad, pady=(0, px(15)))
+    number = tk.Label(actions, bg=BG, fg=SUB, font=(FONT, 9))
+    number.pack(side="left")
+    tk.Label(win, text="仅预览区的文字会写入新会话，并随下一条消息提交。请移除敏感信息和不希望执行的指令。",
+             bg=BG, fg=SUB, font=(FONT, 9), justify="left", wraplength=px(730)).pack(
+        side="bottom", anchor="w", padx=pad, pady=px(11))
+    box = tk.Frame(win, bg="white", highlightthickness=1, highlightbackground=LINE, highlightcolor=KEY)
+    box.pack(fill="both", expand=True, padx=pad)
+    editor = tk.Text(box, width=81, height=11, bd=0, padx=px(13), pady=px(12), spacing2=4,
+                     undo=True, font=(FONT, 11), wrap="char", highlightthickness=0)
+    scroll = Scrollbar(box, command=editor.yview)
+    scroll.pack(side="right", fill="y")
+    editor.config(yscrollcommand=scroll.set)
+    editor.pack(fill="both", expand=True)
+    editor.insert("1.0", initial)
+    placeholder = tk.Label(editor, font=(FONT, 10), fg=MUTED, bg="white",
+                           text="直接输入交接说明，或从上方选择消息。留空将创建空白会话。")
+    placeholder.bind("<Button-1>", lambda _: editor.focus_set())
+
+    def insert(value, replace=False):
+        if not value:
+            messagebox.showinfo("没有可用文字", "没有符合条件的消息，可直接手写交接说明。", parent=win)
+            return
+        if replace:
+            if editor.get("1.0", "end-1c") and not messagebox.askokcancel(
+                    "更新预览", "将替换当前编辑区的文字，继续吗？", parent=win):
+                return
+            editor.delete("1.0", "end")
+        editor.insert("insert", value)
+        editor.edit_separator()
+
+    def pick(messages):
+        dlg = modal(win, "选择消息 · 支持多选")
+        tk.Label(dlg, text="按住 Ctrl 或 Shift 多选，确认后按原顺序插入。", bg=BG, fg=FG).pack(pady=8)
+        choices = tk.Listbox(dlg, width=78, height=16, selectmode="extended", font=(FONT, 10))
+        choices.pack(fill="both", expand=True, padx=12)
+        for i, (who, text) in enumerate(messages, 1):
+            choices.insert("end", f"{i}   {who}   {' '.join(text.split())[:100]}")
+        def choose():
+            items = [messages[i] for i in choices.curselection()]
+            dlg.destroy()
+            insert(transcript(items))
+        button(dlg, "插入所选消息", choose, True).pack(pady=10)
+        apply_theme(dlg, app.registry.prefs["dark"])
+        win.wait_window(dlg)
+        if win.winfo_exists():
+            win.grab_set()
+
+    def fill(mode):
+        nonlocal running
+        if running:
+            return
+        count = n.get()
+        running = True
+        number.config(text="正在本机整理，未调用模型…")
+        submit_btn.configure(state="disabled")
+
+        def work():
+            if "messages" not in holder:
+                holder["messages"] = [(w, m) for w, m in preview(record) if w in ("你", "Codex")]
+            items = holder["messages"]
+            if mode == "summary":
+                return summarize(items, inspect_items(record)[2])
+            if mode == "recent":
+                return last_rounds(items, int(count))
+            if mode == "all":
+                return transcript(items)
+            if mode == "pick":
+                return items
+            return excerpt(record)
+
+        def done(data, error):
+            nonlocal running
+            running = False
+            if not win.winfo_exists():
+                return
+            submit_btn.configure(state="normal")
+            update()
+            if error:
+                messagebox.showerror("无法整理", str(error), parent=win)
+            elif mode == "pick":
+                pick(data)
+            else:
+                insert(data, mode != "excerpt")
+
+        app.background(work, done)
+
+    def update(*_):
+        text = editor.get("1.0", "end-1c")
+        if text:
+            placeholder.place_forget()
+        else:
+            placeholder.place(x=px(16), y=px(12), bordermode="outside")
+        limit = budget(identity.capacity)
+        label = f"估算预算 {limit:,} Token" if limit else "容量未知 · 最多 16,000 字"
+        try:
+            validate_text(text, identity.capacity)
+            color = style_color(SUB, app.dark)
+        except ValueError:
+            color = style_color("#d05041", app.dark)
+        if not running:
+            number.config(text=f"{len(text):,} 字 · 约 {estimate(text):,} Token · {label}", fg=color)
+        editor.edit_modified(False)
+
+    def submit():
+        nonlocal result
+        text = editor.get("1.0", "end-1c")
+        try:
+            validate_text(text, identity.capacity)
+        except ValueError as error:
+            messagebox.showwarning("请精简文字", str(error), parent=win)
+            return
+        result = text
+        win.destroy()
+
+    button(bar, "不带历史", lambda: editor.delete("1.0", "end")).pack(side="left")
+    button(bar, "选取消息", lambda: fill("pick")).pack(side="left", padx=6)
+    n = ttk.Spinbox(bar, from_=1, to=10000, width=5, font=(FONT, 11))
+    n.set("3")
+    n.pack(side="left")
+    button(bar, "最近 N 轮", lambda: fill("recent")).pack(side="left", padx=6)
+    button(bar, "本地交接摘要", lambda: fill("summary")).pack(side="left")
+    button(bar, "全部可用文字", lambda: fill("all")).pack(side="left", padx=6)
+    pick_button = Action(options, "插入预览选区", lambda: insert(selection), "link", small=True)
+    pick_button.pack(side="left")
+    if not selection:
+        pick_button.config(state="disabled")
+    Action(options, "插入最近 4 条摘录", lambda: fill("excerpt"), "link", small=True).pack(side="left", padx=6)
+    Action(options, "裁剪并保留末尾", lambda: insert(trim(editor.get("1.0", "end-1c"), identity.capacity), True),
+           "quiet", small=True).pack(side="right")
+    submit_btn = button(actions, "确认新建并打开", submit, True)
+    submit_btn.pack(side="right")
+    button(actions, "取消", win.destroy).pack(side="right", padx=8)
+    editor.bind("<<Modified>>", update)
+    win.bind("<Escape>", lambda _: win.destroy())
+    update()
+    apply_theme(win, app.registry.prefs["dark"])
+    editor.focus_set()
+    app.root.wait_window(win)
+    return result

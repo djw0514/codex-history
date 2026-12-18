@@ -5,12 +5,26 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
 from codex_history import storage, terminal, ui
+from codex_history.profiles import Registry
+from codex_history.accounts import Identity
+
+
+def settle(root, window):
+    end = time.monotonic() + 5
+    root.update()
+    while window._workers or window.busy or window.search_running:
+        if time.monotonic() > end:
+            raise AssertionError("Background task timed out")
+        time.sleep(.01)
+        root.update()
+    root.update()
 
 
 class LocalHistoryTests(unittest.TestCase):
@@ -171,6 +185,26 @@ class LocalHistoryTests(unittest.TestCase):
             self.assertEqual(kwargs["creationflags"], terminal.subprocess.CREATE_NEW_CONSOLE)
             dll.kernel32.SetDllDirectoryW.assert_called_with("bundle")
 
+    def test_child_env_only_strips_bundled_tcl_tk_paths(self):
+        bundle = self.home / "bundle"
+        tcl = str(bundle / "_tcl_data")
+        tk_path = str(bundle / "_tk_data")
+        with patch.object(terminal.sys, "_MEIPASS", str(bundle), create=True), patch.dict(
+            os.environ, TCL_LIBRARY=tcl, TK_LIBRARY=tk_path
+        ):
+            child = terminal.child_env(self.home)
+            self.assertNotIn("TCL_LIBRARY", child)
+            self.assertNotIn("TK_LIBRARY", child)
+            self.assertEqual(os.environ["TCL_LIBRARY"], tcl)
+            self.assertEqual(os.environ["TK_LIBRARY"], tk_path)
+        # A source process may itself have been started by an older EXE.
+        custom = str(self.home / "custom" / "tk8.6")
+        with patch.dict(os.environ, TCL_LIBRARY=str(self.home / "_MEI123" / "_tcl_data"),
+                        TK_LIBRARY=custom):
+            child = terminal.child_env()
+            self.assertNotIn("TCL_LIBRARY", child)
+            self.assertEqual(child["TK_LIBRARY"], custom)
+
     def test_find_npm_cli(self):
         mock_root = Path("C:/programs")
         js = mock_root / "node_modules/@openai/codex/bin/codex.js"
@@ -191,10 +225,16 @@ class LocalHistoryTests(unittest.TestCase):
         errors = []
         root.report_callback_exception = lambda *args: errors.append(args)
         with patch("tkinter.messagebox.showerror", side_effect=AssertionError), patch(
+            "codex_history.ui.inspect_account", return_value=Identity("chatgpt")
+        ), patch(
             "codex_history.ui.new_console"
         ) as launch:
-            win = ui.Browser(root)
+            win = ui.Browser(root, Registry(self.home / "app", self.home))
             root.update()
+            self.assertEqual(len(win.tree.get_children()), 2)
+            self.assertTrue(win.tree.parent(self.ids[0]).startswith("project:"))
+            win.grouped.set(False)
+            win.filter()
             self.assertEqual(len(win.tree.get_children()), 2)
             win.tree.selection_set(self.ids[0])
             root.update()
@@ -209,7 +249,7 @@ class LocalHistoryTests(unittest.TestCase):
             win.deep.set(True)
             win.term.set("Answer1")
             win.filter()
-            root.update()
+            settle(root, win)
             self.assertEqual(win.tree.get_children(), (self.ids[1],))
             win.tree.selection_set(self.ids[1])
             root.update()
@@ -217,15 +257,18 @@ class LocalHistoryTests(unittest.TestCase):
                 "tkinter.filedialog.askdirectory", return_value=str(self.home)
             ) as choose, patch("tkinter.messagebox.askokcancel", return_value=False):
                 win.resume()
+                settle(root, win)
                 choose.assert_called_once()
                 launch.assert_not_called()
             with patch("tkinter.filedialog.askdirectory", return_value=str(self.home)), patch(
                 "tkinter.messagebox.askokcancel", return_value=True
             ), patch("tkinter.Tk.clipboard_clear"), patch("tkinter.Tk.clipboard_append") as copy:
                 win.copy_cmd()
-                copy.assert_called_once_with("codex resume --no-daemon " + self.ids[1])
+                settle(root, win)
+                copy.assert_called_once_with(terminal.resume_command(self.ids[1], self.home, self.home))
                 win.resume()
-                launch.assert_called_once_with(self.ids[1], str(self.home))
+                settle(root, win)
+                launch.assert_called_once_with(self.ids[1], str(self.home), self.home)
             win.reset()
             win.kind.current(3)
             win.filter()
@@ -238,12 +281,13 @@ class LocalHistoryTests(unittest.TestCase):
             root.update()
             self.assertEqual(win.current, self.ids[3])
             self.assertFalse(win.deep.get())
-            with patch("codex_history.ui.sessions", side_effect=sqlite3.OperationalError), patch(
+            with patch("codex_history.storage.sessions", side_effect=sqlite3.OperationalError), patch(
                 "tkinter.messagebox.showerror"
             ) as alert:
                 win.reload()
                 root.update()
-                alert.assert_called_once()
+                alert.assert_not_called()
+                self.assertIn("无法读取", win.status["text"])
                 self.assertEqual(win.tree.get_children(), ())
                 self.assertIsNone(win.current)
                 self.assertEqual(str(win.launch["state"]), "disabled")

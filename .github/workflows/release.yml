@@ -25,6 +25,9 @@ jobs:
         run: |
           $version = python -c "from scripts.build_exe import VERSION; print(VERSION)"
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Tag does not match build version" }
+      - name: Install image support
+        run: |
+          python -m pip install --only-binary=:all: Pillow==13.0.0
       - name: Run tests
         run: python -B -m unittest discover -s tests -v
       - name: Install build tool
@@ -40,6 +43,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $files = @(Get-ChildItem -File dist | Where-Object { $_.Extension -in '.exe','.msi','.txt' } | ForEach-Object { $_.FullName })
+          $files = @(Get-ChildItem -File "dist/$env:GITHUB_REF_NAME" | Where-Object { $_.Extension -in '.exe','.msi','.txt' } | ForEach-Object { $_.FullName })
           if ($files.Count -ne 3) { throw "Expected the installer, portable EXE and hashes" }
           gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "Codex History $env:GITHUB_REF_NAME for Windows x64" --notes-file scripts/release-notes.md

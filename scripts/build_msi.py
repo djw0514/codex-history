@@ -5,11 +5,10 @@ import msilib as msi
 from msilib import schema, sequence
 from uuid import UUID, uuid5
 
-from build_exe import NAME, ROOT, VERSION
+from build_exe import DIST, NAME, ROOT, VERSION
 
 UPGRADE = "{3ADE37E2-791F-4C50-989E-98555E631A19}"
 COMPONENT = "{88995B06-0E52-4BCC-BF96-54883C25F313}"
-DIST = ROOT / "dist"
 EXE = DIST / f"{NAME}.exe"
 MSI = DIST / f"{NAME}.msi"
 
@@ -60,7 +59,7 @@ def build():
     )
     add(
         "File",
-        ("MainExe", "App", "CODEXH~1.EXE|CodexHistory.exe", EXE.stat().st_size, None, None, 512, 1),
+        ("MainExe", "App", "CODEXH~1.EXE|CodexHistory.exe", EXE.stat().st_size, VERSION + ".0", None, 512, 1),
     )
     add("RemoveFile", ("CleanFolder", "App", None, "INSTALLDIR", 2))
     for location in ("DesktopFolder", "ProgramMenuFolder"):
@@ -73,7 +72,7 @@ def build():
                 "App",
                 "[#MainExe]",
                 None,
-                "Browse local Codex conversations",
+                "Manage Codex accounts and browse local conversations",
                 None,
                 "AppIcon.exe",
                 0,

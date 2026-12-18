@@ -6,8 +6,27 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.0.1"
+VERSION = "2.1.1"
 NAME = f"CodexHistory-{VERSION}-windows-x64"
+DIST = ROOT / "dist" / f"v{VERSION}"
+
+
+def version_info(build_dir):
+    numbers = tuple(map(int, VERSION.split("."))) + (0,)
+    target = build_dir / "version_info.txt"
+    target.write_text(f"""VSVersionInfo(
+    ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, mask=63, flags=0,
+                      OS=262148, fileType=1, subtype=0, date=(0, 0)),
+    kids=[StringFileInfo([StringTable('080404B0', [
+        StringStruct('FileDescription', 'Codex History'),
+        StringStruct('FileVersion', '{VERSION}'),
+        StringStruct('InternalName', 'CodexHistory'),
+        StringStruct('OriginalFilename', 'CodexHistory.exe'),
+        StringStruct('ProductName', 'Codex History'),
+        StringStruct('ProductVersion', '{VERSION}')])]),
+        VarFileInfo([VarStruct('Translation', [2052, 1200])])])
+""", encoding="utf8")
+    return target
 
 
 def build():
@@ -15,11 +34,13 @@ def build():
         raise SystemExit("Use a 64-bit Windows CPython interpreter.")
     build_dir = ROOT / "build"
     build_dir.mkdir(exist_ok=True)
-    output = ROOT / "dist"
+    DIST.mkdir(parents=True, exist_ok=True)
     runtime = Path(sys.base_prefix)
     notices = [runtime / "LICENSE.txt", runtime / "tcl/tk8.6/license.terms"]
     dist = importlib.metadata.distribution("pyinstaller")
     notices.extend(dist.locate_file(p) for p in dist.files if p.name == "COPYING.txt")
+    pillow = importlib.metadata.distribution("pillow")
+    notices.extend(pillow.locate_file(p) for p in pillow.files if p.name == "LICENSE")
     options = []
     for path in notices:
         if path.is_file():
@@ -35,6 +56,8 @@ def build():
             "--noupx",
             "--name",
             NAME,
+            "--version-file",
+            str(version_info(build_dir)),
             "--icon",
             str(ROOT / "scripts/codex-history.ico"),
             "--specpath",
@@ -42,14 +65,14 @@ def build():
             "--workpath",
             str(build_dir),
             "--distpath",
-            str(output),
+            str(DIST),
             *options,
             str(ROOT / "__main__.py"),
         ],
         cwd=ROOT,
         check=True,
     )
-    subprocess.run([str(output / f"{NAME}.exe"), "--self-test"], check=True, timeout=240)
+    subprocess.run([str(DIST / f"{NAME}.exe"), "--self-test"], check=True, timeout=240)
 
 
 if __name__ == "__main__":

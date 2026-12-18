@@ -7,6 +7,9 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         # Verify the packaged Tcl/Tk and SQLite libraries without opening any user data.
         import sqlite3
+        from pathlib import Path
+        import tempfile
+        from uuid import uuid4
         from contextlib import closing
         from codex_history import ui
 
@@ -15,6 +18,15 @@ def main():
         try:
             with closing(sqlite3.connect(":memory:")) as db:
                 db.execute("SELECT 1").fetchone()
+            empty = Path(tempfile.gettempdir()) / f"history-self-test-{uuid4()}"
+            window = ui.Browser(root, ui.Registry(empty, empty / "default"))
+            if window.data or window.registry.current.managed:
+                raise RuntimeError("Unexpected data in isolated self-test")
+            if getattr(sys, "frozen", False):
+                from PIL import Image, ImageTk
+                thumbnail = ImageTk.PhotoImage(Image.new("RGB", (2, 2)), master=root)
+                if thumbnail.width() != 2:
+                    raise RuntimeError("Image preview unavailable")
             root.update()
         finally:
             root.destroy()
@@ -22,6 +34,10 @@ def main():
     if sys.argv[1:] == ["--help"]:
         print("Codex History | python -I -B .")
         return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "--new":
+        from codex_history.terminal import continue_in_terminal
+
+        return continue_in_terminal(None, sys.argv[2])
     if len(sys.argv) == 4 and sys.argv[1] == "--continue":
         from codex_history.terminal import continue_in_terminal
 

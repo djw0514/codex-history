@@ -1,0 +1,297 @@
+"""The local catalogue contains names, locations and thread references, never tokens."""
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+from uuid import uuid4
+
+from .storage import codex_home, managed_default, UID
+
+
+@dataclass(frozen=True)
+class Profile:
+    key: str
+    name: str
+    home: Path
+    kind: str
+
+    @property
+    def managed(self):
+        return self.kind == "managed"
+
+    @property
+    def runnable(self):
+        return self.kind in ("default", "managed")
+
+    def check_home(self):
+        if not self.home.is_dir():
+            raise ValueError(f"{self.name} 的数据目录不可用，请检查路径。")
+        if self.managed and self.home.resolve() != self.home.parent.resolve() / self.key:
+            raise ValueError("账号目录发生重定向，已取消操作。")
+
+    def row_key(self, ident):
+        return ident if self.key == "default" else f"{self.key}/{ident}"
+
+
+def _label(value):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 32 or not value.isprintable():
+        raise ValueError("名称须为 1 至 32 个可显示的字符。")
+    return value.strip()
+
+
+def _row_key(value):
+    if not isinstance(value, str):
+        return False
+    source, _, ident = value.rpartition("/")
+    return bool((not source or re.fullmatch("[a-f0-9]{32}", source)) and UID.fullmatch(ident))
+
+
+def clean_notes(data):
+    result = {}
+    for key, fields in data.items():
+        if not _row_key(key) or not isinstance(fields, dict):
+            continue
+        result[key] = {k: bool(fields.get(k)) for k in ("star", "pin")}
+        for name, limit in (("tags", 512), ("note", 8000), ("author", 64)):
+            value = fields.get(name, "")
+            result[key][name] = value[:limit].strip() if isinstance(value, str) else ""
+    return result
+
+
+def clean_projects(data):
+    return {key: {n: fields[n][:4096] for n in ("alias", "folder", "default")
+                  if isinstance(fields.get(n), str)}
+            for key, fields in data.items() if isinstance(key, str) and isinstance(fields, dict)}
+
+
+def clean_prefs(data):
+    prefs = {}
+    if isinstance(data.get("dark"), bool):
+        prefs["dark"] = data["dark"]
+    for name, low in (("refresh", 60), ("watch", 3)):
+        n = data.get(name)
+        if type(n) is int and (n == 0 or low <= n <= 86400):
+            prefs[name] = n
+    return prefs
+
+
+class Registry:
+    """Keep the default CLI home available without owning its login or changing its config."""
+
+    def __init__(self, root=None, default=None, *, fallback=False, recover=False):
+        if root is None:
+            local = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local"
+            root = Path(local) / "CodexHistory"
+        self.root = Path(root).absolute()
+        self.file = self.root / "accounts.json"
+        self.default = Profile("default", "默认 CLI", default or codex_home(), "default")
+        self.profiles = {self.default.key: self.default}
+        self._default_alias = None
+        self.active = self.default.key
+        self.links = {}
+        self.notes, self.projects = {}, {}
+        self.prefs = {"dark": False, "refresh": 300, "watch": 8}
+        self._saved = None
+        self.read_only = fallback
+        self.unavailable = []
+        if fallback:
+            return
+        try:
+            self._saved = self.file.read_bytes()
+        except FileNotFoundError:
+            return
+        try:
+            cfg = json.loads(self._saved)
+            if cfg["version"] != 1:
+                raise ValueError()
+            if not isinstance(cfg["profiles"], list):
+                raise ValueError()
+            for row in cfg["profiles"]:
+                try:
+                    key, kind = row["id"], row["kind"]
+                    if not re.fullmatch("[a-f0-9]{32}", key) or key in self.profiles:
+                        raise ValueError()
+                    if kind not in ("managed", "history", "archive"):
+                        raise ValueError()
+                    home = self._managed_home(key) if kind == "managed" else Path(row["path"])
+                    if not home.is_absolute():
+                        raise ValueError()
+                    self.profiles[key] = Profile(key, self._name(row["name"]), home, kind)
+                except (ValueError, TypeError, KeyError, OSError):
+                    if not recover:
+                        raise
+                    self.unavailable.append(row)
+            self._default_alias = managed_default(self.profiles.values())
+            if self.profiles.get(cfg["active"], self.default).runnable and cfg["active"] in self.profiles:
+                self.active = cfg["active"]
+            elif not recover and cfg["active"] not in self.profiles:
+                raise ValueError()
+            for dest, src in cfg["links"].items():
+                if not _row_key(dest) or not _row_key(src):
+                    raise ValueError()
+                self.links[dest] = src
+            self.notes = clean_notes(cfg.get("notes", {}))
+            self.projects = clean_projects(cfg.get("projects", {}))
+            self.prefs.update(clean_prefs(cfg.get("prefs", {})))
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+            raise ValueError(f"无法解析账号列表，原文件已保留。请检查 {self.file}") from error
+
+    def _managed_home(self, key):
+        return self.root / "profiles" / key
+
+    def _name(self, name, except_key=None):
+        name = _label(name)
+        if any(p.key != except_key and p.name.casefold() == name.casefold()
+               for p in self.profiles.values()):
+            raise ValueError("名称已使用，请另取一个名称。")
+        return name
+
+    @property
+    def sources(self):
+        """One selectable source per home. Keep 'default' in the saved settings."""
+        return tuple(p for p in self.profiles.values() if not self._default_alias or p != self.default)
+
+    def resolve_profile(self, key):
+        if key == self.default.key and self._default_alias:
+            return self._default_alias
+        return self.profiles.get(key)
+
+    @property
+    def current(self):
+        return self.resolve_profile(self.active)
+
+    def _save(self, profiles, active, links, *, notes=None, projects=None, prefs=None):
+        if self.read_only:
+            raise ValueError("登记文件无法读取，当前仅可浏览默认来源。")
+        notes = self.notes if notes is None else notes
+        projects = self.projects if projects is None else projects
+        prefs = self.prefs if prefs is None else prefs
+        rows = []
+        for profile in profiles.values():
+            if profile == self.default:
+                continue
+            row = dict(id=profile.key, kind=profile.kind, name=profile.name)
+            if not profile.managed:
+                row["path"] = str(profile.home)
+            rows.append(row)
+        rows.extend(self.unavailable)
+        data = json.dumps(dict(version=1, profiles=rows, active=active, links=links,
+                               notes=notes, projects=projects, prefs=prefs),
+                          ensure_ascii=False, indent=2).encode("utf8")
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self.root / f"accounts-{uuid4().hex}.tmp"
+        try:
+            tmp.write_bytes(data)
+            try:
+                existing = self.file.read_bytes()
+            except FileNotFoundError:
+                existing = None
+            if existing != self._saved:
+                raise ValueError("另一窗口已修改账号列表，请重新打开软件后再操作。")
+            tmp.replace(self.file)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self._saved = data
+        if profiles is not self.profiles:
+            self._default_alias = managed_default(profiles.values())
+        self.profiles, self.active, self.links = profiles, active, links
+        self.notes, self.projects, self.prefs = notes, projects, prefs
+
+    def annotate(self, key, **fields):
+        notes = clean_notes({key: {**self.notes.get(key, {}), **fields}})
+        self._save(self.profiles, self.active, self.links, notes={**self.notes, **notes})
+
+    def project(self, key, **fields):
+        projects = clean_projects({key: {**self.projects.get(key, {}), **fields}})
+        self._save(self.profiles, self.active, self.links, projects={**self.projects, **projects})
+
+    def preferences(self, **values):
+        self._save(self.profiles, self.active, self.links,
+                   prefs={**self.prefs, **clean_prefs(values)})
+
+    def discover(self, parent=None):
+        """Offer only immediate children. A removed home is never silently signed in again."""
+        directory = Path(parent) if parent else self.root / "profiles"
+        if not directory.is_dir():
+            return []
+        known = {p.home.absolute() for p in self.profiles.values()}
+        found = []
+        for path in directory.iterdir():
+            try:
+                if path in known or not path.is_dir() or path.resolve() != directory.resolve() / path.name:
+                    continue
+                if parent is None:
+                    if re.fullmatch("[a-f0-9]{32}", path.name) and path.name not in self.profiles:
+                        found.append(path)
+                elif (path / "sessions").is_dir() or any(path.glob("state_*.sqlite")):
+                    found.append(path)
+                elif (path / ".codex").is_dir() and path / ".codex" not in known:
+                    found.append(path / ".codex")
+            except (OSError, RuntimeError):
+                continue
+        return sorted(found)
+
+    def restore_profile(self, key, name):
+        if not re.fullmatch("[a-f0-9]{32}", key) or self._managed_home(key) not in self.discover():
+            raise ValueError("只能恢复本软件独立账号目录中未登记的账号。")
+        profile = Profile(key, self._name(name), self._managed_home(key), "managed")
+        profile.check_home()
+        self._save({**self.profiles, key: profile}, self.active, self.links)
+        return profile
+
+    def related(self, key):
+        return [(dest, source) for dest, source in self.links.items()
+                if key == source or key == dest]
+
+    def create(self, name):
+        if self.read_only:
+            raise ValueError("登记文件只读，暂时无法添加账号。")
+        name = self._name(name)
+        key = uuid4().hex
+        home = self._managed_home(key)
+        home.mkdir(parents=True)
+        # Only write a fresh profile. Never edit existing Codex settings or copy login files.
+        with (home / "config.toml").open("x", encoding="utf8") as config:
+            config.write('cli_auth_credentials_store = "auto"\nforced_login_method = "chatgpt"\n')
+        profile = Profile(key, name, home, "managed")
+        self._save({**self.profiles, key: profile}, self.active, self.links)
+        return profile
+
+    def attach(self, name, folder):
+        name = self._name(name)
+        home = Path(folder).resolve(strict=True)
+        if not home.is_dir() or any(home == p.home.resolve() for p in self.profiles.values()):
+            raise ValueError("请选择尚未接入的 Codex 数据目录。")
+        profile = Profile(uuid4().hex, name, home, "history")
+        self._save({**self.profiles, profile.key: profile}, self.active, self.links)
+        return profile
+
+    def rename(self, key, name):
+        p = self.profiles[key]
+        if p == self.default:
+            raise ValueError("默认 CLI 名称不可修改。")
+        profile = Profile(key, self._name(name, key), p.home, p.kind)
+        self._save({**self.profiles, key: profile}, self.active, self.links)
+
+    def select(self, key):
+        if not self.profiles[key].runnable:
+            raise ValueError("仅供浏览的目录不能用于启动终端。")
+        if key != self.active:
+            self._save(self.profiles, key, self.links)
+
+    def remove(self, key):
+        if key == self.default.key:
+            raise ValueError("不能移除默认 CLI。")
+        profiles = {k: p for k, p in self.profiles.items() if k != key}
+        active = self.active if self.active in profiles else self.default.key
+        prefix = key + "/"
+        links = {k: v for k, v in self.links.items()
+                 if not k.startswith(prefix) and not v.startswith(prefix)}
+        self._save(profiles, active, links)
+
+    def link(self, dest, source):
+        if not _row_key(dest) or not _row_key(source) or dest == source:
+            raise ValueError("接手会话的编号无效。")
+        self._save(self.profiles, self.active, {**self.links, dest: source})

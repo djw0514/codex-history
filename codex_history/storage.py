@@ -7,9 +7,18 @@ from pathlib import Path
 import re
 import sqlite3
 from datetime import datetime
+from collections import defaultdict, OrderedDict
+
+from .privacy import redact
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10 can attach a database folder explicitly.
+    tomllib = None
 
 UID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 KINDS = ("交互会话", "自动执行", "辅助任务", "全部记录")
+_UNREADABLE_MESSAGE = ("提示", "此条消息无法解析，已跳过。")
 
 
 def codex_home():
@@ -17,8 +26,8 @@ def codex_home():
 
 
 @contextlib.contextmanager
-def read_db(prefix):
-    home = codex_home()
+def read_db(prefix, home=None):
+    home = home or codex_home()
     candidates = [p for p in home.glob(prefix + "_*.sqlite") if p.stem[len(prefix) + 1 :].isdigit()]
     if not candidates:
         raise FileNotFoundError(f"在 {home} 下找不到 {prefix} 历史数据库。")
@@ -30,7 +39,7 @@ def read_db(prefix):
 
 
 def clean(text):
-    return " ".join((text or "").split())
+    return " ".join(str(text or "").split())
 
 
 def category(src):
@@ -41,16 +50,31 @@ def category(src):
     return KINDS[2]
 
 
-def sessions():
+def sessions(home=None):
     """Assign local labels in creation order, then sort by recent activity."""
-    with read_db("state") as db:
-        items = db.execute(
-            """
-          SELECT id, source, cwd, archived, updated_at, creator_user_id, creator_account_id,
-                 coalesce(nullif(name,''), nullif(title,''), substr(preview,1,300),'') label,
-                 substr(first_user_message,1,1000) first_msg
-          FROM threads ORDER BY created_at, id"""
-        ).fetchall()
+    with read_db("state", home) as db:
+        columns = {column[1] for column in db.execute("PRAGMA table_info(threads)")}
+        if "id" not in columns:
+            raise sqlite3.DatabaseError("Missing threads index")
+
+        def field(name, default="NULL"):
+            return name if name in columns else default
+
+        def timestamp(name):
+            return field(name, field(name + "_ms") + " / 1000")
+
+        # Older CLI versions may have no creator columns or thread names.
+        items = db.execute(f"""
+            SELECT id, {field('source')} AS source, {field('cwd')} AS cwd,
+                   {field('archived', '0')} AS archived,
+                   CAST({timestamp('created_at')} AS INTEGER) AS created_at,
+                   {timestamp('updated_at')} AS updated_at,
+                   {field('creator_user_id')} AS creator_user_id,
+                   {field('creator_account_id')} AS creator_account_id,
+                   coalesce(nullif({field('name')},''), nullif({field('title')},''),
+                            substr({field('preview')},1,300),'') label,
+                   substr({field('first_user_message')},1,1000) first_msg
+            FROM threads ORDER BY created_at, id""").fetchall()
     labels, records = {}, {}
     for r in items:
         ident = r["id"]
@@ -60,9 +84,10 @@ def sessions():
         account = labels.setdefault(owner, f"账号 {len(labels)+1}") if any(owner) else "早期记录"
         kind = category(r["source"])
         title = clean(r["label"]) or clean(r["first_msg"]) or f"{kind} · {ident[-8:]}"
+        title = redact(title)
         if r["archived"]:
             title = "［已归档］" + title
-        cwd = (r["cwd"] or "").removeprefix("\\\\?\\")
+        cwd = str(r["cwd"] or "").removeprefix("\\\\?\\")
         try:
             updated = int(r["updated_at"])
             when = datetime.fromtimestamp(updated).strftime("%Y-%m-%d %H:%M")
@@ -70,6 +95,8 @@ def sessions():
             updated, when = -1, "时间未知"
         records[ident] = dict(
             id=ident,
+            owner=owner,
+            created=r["created_at"] or 0,
             kind=kind,
             account=account,
             title=title,
@@ -112,30 +139,344 @@ def decode_message(raw):
     return "你", "".join(parts)
 
 
-def messages(ident):
-    with read_db("thread_history") as db:
+def messages(ident, home=None):
+    with read_db("thread_history", home) as db:
         for row in db.execute(
             """SELECT item_json FROM thread_items WHERE thread_id=?
             AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal""",
             (ident,),
         ):
-            who, body = decode_message(row[0]) or ("提示", "此条消息无法解析，已跳过。")
+            who, body = decode_message(row[0]) or _UNREADABLE_MESSAGE
             if body.strip():
                 yield who, body.strip()
 
 
-def search_bodies(needle):
-    """Run only when a user opts in to searching message text."""
-    needle = needle.casefold()
-    found = set()
-    with read_db("thread_history") as db:
+def _search_rows(home, incomplete):
+    """A single broken message makes the thread eligible for JSONL search too."""
+    with read_db("thread_history", home) as db:
         for key, raw in db.execute(
             """SELECT thread_id, item_json FROM thread_items
             WHERE item_type IN ('userMessage','agentMessage')"""
         ):
-            if key in found:
-                continue
             message = decode_message(raw)
-            if message and needle in message[1].casefold():
-                found.add(key)
+            if message is None:
+                incomplete.add(key)
+            elif message[1].strip():
+                yield key, message[1].casefold()
+
+
+def search_bodies(needle, home=None, indexed=None):
+    """Run only when a user opts in to searching message text."""
+    needle = needle.casefold()
+    found, incomplete = set(), set()
+    for key, text in _search_rows(home, incomplete):
+        if indexed is not None:
+            indexed.add(key)
+        if key not in found and needle in text:
+            found.add(key)
+    if indexed is not None:
+        indexed.difference_update(incomplete)
     return found
+
+
+def database_dir(profile):
+    override = os.environ.get("CODEX_SQLITE_HOME") if profile.kind == "default" else None
+    config = profile.home / "config.toml"
+    if not override and tomllib and config.is_file():
+        with config.open("rb") as stream:
+            override = tomllib.load(stream).get("sqlite_home")
+    if not override:
+        return profile.home
+    if not isinstance(override, str):
+        raise ValueError("sqlite_home 路径无效")
+    return (profile.home / Path(override).expanduser()).absolute()
+
+
+def project_key(cwd):
+    return os.path.normcase(os.path.normpath(cwd)) if cwd else ""
+
+
+def _events(path, ident):
+    with path.open("rb") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict) and isinstance(event.get("payload"), dict):
+                if event.get("type") == "session_meta" and event["payload"].get("id") != ident:
+                    raise ValueError("会话文件编号不匹配")
+                yield event.get("type"), event["payload"]
+
+
+def _legacy_messages(path, ident):
+    # Use visible events where available. Do not expose system prompts or tool output.
+    have_events = False
+    for kind, payload in _events(path, ident):
+        if kind != "event_msg":
+            continue
+        who = {"user_message": "你", "agent_message": "Codex"}.get(str(payload.get("type")))
+        text = payload.get("message")
+        if who and isinstance(text, str) and text.strip():
+            have_events = True
+            yield who, text.strip()
+    if have_events:
+        return
+    for kind, payload in _events(path, ident):
+        if kind != "response_item" or payload.get("type") != "message":
+            continue
+        who = {"user": "你", "assistant": "Codex"}.get(str(payload.get("role")))
+        content = payload.get("content")
+        if not who or not isinstance(content, list):
+            continue
+        text = "\n".join(p["text"] for p in content if isinstance(p, dict)
+                         and p.get("type") in ("input_text", "output_text", "text")
+                         and isinstance(p.get("text"), str))
+        if text.strip():
+            yield who, text.strip()
+
+
+def _legacy_record(path, ident, archived):
+    # Only inspect the first line for the index. Read conversation text on demand.
+    with path.open("rb") as stream:
+        first = json.loads(stream.readline(1_048_576))
+    if not isinstance(first, dict) or first.get("type") != "session_meta":
+        raise ValueError("会话文件缺少元数据")
+    meta = first.get("payload")
+    if not isinstance(meta, dict) or meta.get("id") != ident:
+        raise ValueError("会话文件编号不匹配")
+    source = meta.get("source", "cli")
+    kind = category(source)
+    cwd = str(meta.get("cwd") or "").removeprefix("\\\\?\\")
+    modified = int(path.stat().st_mtime)
+    when = datetime.fromtimestamp(modified).strftime("%Y-%m-%d %H:%M")
+    title = ("［已归档］" if archived else "") + "本地文件 · " + ident[-8:]
+    return dict(id=ident, title=title, cwd=cwd, when=when, updated=modified, created=modified,
+                owner=(None, None), kind=kind, archived=archived, legacy=True,
+                search=" ".join((title, cwd, when, ident, kind)).casefold())
+
+
+def _rollouts(home):
+    root = home.resolve()
+    for name in ("sessions", "archived_sessions"):
+        folder = home / name
+        if not folder.is_dir() or not folder.resolve().is_relative_to(root):
+            continue
+        for path in folder.rglob("rollout-*.jsonl"):
+            ident = path.stem[-36:]
+            try:
+                if UID.fullmatch(ident) and path.resolve().is_relative_to(root) and path.stat().st_size:
+                    yield ident, path, name == "archived_sessions"
+            except FileNotFoundError:  # A running CLI may archive a file during refresh.
+                continue
+
+
+def managed_default(profiles):
+    """Resolve an inherited CLI home without equating unrelated homes sharing SQLite."""
+    default = next((p for p in profiles if p.key == "default"), None)
+    if default is None or os.environ.get("CODEX_SQLITE_HOME"):
+        return None
+    try:
+        home = default.home.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    for profile in profiles:
+        if not profile.managed:
+            continue
+        try:
+            if profile.home.resolve() == home:
+                return profile
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
+def distinct_sources(profiles):
+    profiles = tuple(profiles)
+    if managed_default(profiles) is None:
+        return profiles
+    return tuple(p for p in profiles if p.key != "default")
+
+
+def catalog(profiles):
+    """Merge indexes without modifying any database. Keep duplicate UUIDs source-scoped."""
+    records, warnings, seen = {}, [], set()
+    for profile in distinct_sources(profiles):
+        try:
+            home = profile.home
+            if not home.is_dir():
+                warnings.append(f"{profile.name} 的数据目录不可用")
+                continue
+            if profile.kind == "archive":
+                from .archives import archived_rows
+                records.update(archived_rows(profile))
+                continue
+            dbdir = database_dir(profile)
+            physical = dbdir.resolve()
+            if physical in seen:
+                warnings.append(f"{profile.name} 的数据库已由其他来源载入")
+                continue
+            seen.add(physical)
+            try:
+                items = sessions(dbdir)
+            except FileNotFoundError:
+                items = {}
+            except (OSError, sqlite3.Error, ValueError, TypeError):
+                warnings.append(f"{profile.name} 的索引无法读取，尝试会话文件")
+                items = {}
+            missing = 0
+            for ident, path, archived in _rollouts(home):
+                if ident not in items:
+                    try:
+                        items[ident] = _legacy_record(path, ident, archived)
+                    except (OSError, ValueError, OverflowError, RecursionError):
+                        missing += 1
+                        continue
+                items[ident]["file"] = path
+            if missing:
+                warnings.append(f"{profile.name} 有 {missing} 个会话文件无法识别")
+            if not items and not profile.managed:
+                warnings.append(f"{profile.name} 暂无可读历史")
+            for ident, item in items.items():
+                item.update(profile=profile, dbdir=dbdir, project=project_key(item["cwd"]))
+                records[profile.row_key(ident)] = item
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError, sqlite3.Error):
+            warnings.append(f"{profile.name} 的路径或配置无法读取")
+    labels = {}
+    for r in sorted(records.values(), key=lambda x: (x["created"] or 0, x["id"])):
+        owner = r["owner"]
+        label = labels.setdefault(owner, f"账号 {len(labels)+1}") if any(owner) else "早期记录"
+        # Regenerate the searchable label after merging the per-home creation orders.
+        if "account" in r:
+            r["search"] = r["search"].removesuffix(" " + r["account"].casefold())
+        r["account"] = label
+        r["search"] += f" {label} {r['profile'].name}".casefold()
+    return dict(sorted(records.items(), key=lambda kv: -kv[1]["updated"])), warnings
+
+
+def _history_messages(record):
+    path = record.get("file")
+    ident = record["id"]
+    if record.get("legacy"):
+        return _legacy_messages(path, ident)
+    rows = messages(ident, record["dbdir"])
+    if not path:
+        return rows
+
+    # Choose a single transcript before displaying anything, so switching to
+    # JSONL partway through a damaged thread cannot duplicate the first turns.
+    indexed = []
+    try:
+        indexed.extend(rows)
+    except FileNotFoundError:
+        return _legacy_messages(path, ident)
+    except (OSError, sqlite3.Error):
+        indexed.append(_UNREADABLE_MESSAGE)
+    if not indexed:
+        return _legacy_messages(path, ident)
+    if _UNREADABLE_MESSAGE not in indexed:
+        return indexed
+
+    try:
+        recovered = list(_legacy_messages(path, ident))
+    except (OSError, ValueError):
+        return indexed
+    # A stale or shorter rollout must not replace valid SQLite messages.
+    # Each damaged row also needs at least one visible replacement.
+    remaining = iter(recovered)
+    for row in indexed:
+        if not any(row == _UNREADABLE_MESSAGE or row == item for item in remaining):
+            return indexed
+    return recovered
+
+
+def preview(record, *, require_complete=False):
+    if record.get("snapshot"):
+        from .archives import read_entry
+        for who, message in read_entry(record)["messages"]:
+            yield who, message
+        return
+    for who, text in _history_messages(record):
+        if require_complete and who not in ("你", "Codex"):
+            raise ValueError("会话正文不完整，无法从本地会话文件恢复全部消息。")
+        yield who, redact(text)
+
+
+def search_catalog(records, needle, cache=None):
+    """Search each database once and fall back to JSONL for unindexed threads."""
+    needle = needle.casefold()
+    by_db = defaultdict(list)
+    for key, row in records.items():
+        by_db[row["dbdir"]].append((key, row))
+    hits, warnings = set(), []
+    for directory, group in by_db.items():
+        if group[0][1].get("snapshot"):
+            for key, record in group:
+                try:
+                    if any(needle in text.casefold() for _, text in preview(record)):
+                        hits.add(key)
+                except (OSError, ValueError, TypeError):
+                    warnings.append(record["profile"].name)
+            continue
+        indexed, matched = set(), set()
+        try:
+            matched = (cache.find(directory, needle, indexed) if cache is not None
+                       else search_bodies(needle, directory, indexed))
+        except (OSError, sqlite3.Error):
+            if any(not row.get("file") for _, row in group):
+                warnings.append(group[0][1]["profile"].name)
+        for key, row in group:
+            if row["id"] in matched:
+                hits.add(key)
+            elif row["id"] not in indexed and row.get("file"):
+                try:
+                    if any(needle in body.casefold() for _, body in _legacy_messages(row["file"], row["id"])):
+                        hits.add(key)
+                except (OSError, ValueError, TypeError):
+                    warnings.append(row["profile"].name)
+    return hits, sorted(set(warnings))
+
+
+class TextCache:
+    """A bounded, lazy, in-memory index. Only one UI search worker enters it at a time."""
+
+    def __init__(self, size=64 * 1024 * 1024):
+        self.size = size
+        self.items = OrderedDict()
+        self.bytes = 0
+
+    @staticmethod
+    def stamp(directory):
+        return tuple(sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns)
+                            for p in directory.glob("thread_history_*.sqlite*")
+                            if p.name.endswith((".sqlite", ".sqlite-wal"))))
+
+    def find(self, directory, needle, indexed):
+        stamp = self.stamp(directory)
+        word = needle.casefold().encode("utf8")
+        old = self.items.pop(directory, None)
+        if old:
+            if old[0] == stamp:
+                self.items[directory] = old
+                indexed.update(old[1])
+                indexed.difference_update(old[3])
+                return {k for k, values in old[1].items() if any(word in b for b in values)}
+            self.bytes -= old[2]
+        text, found, size = defaultdict(list), set(), 0
+        incomplete = set()
+        for ident, body in _search_rows(directory, incomplete):
+            indexed.add(ident)
+            data = body.encode("utf8")
+            if word in data:
+                found.add(ident)
+            size += len(data) + 64
+            if size <= self.size:
+                text[ident].append(data)
+        indexed.difference_update(incomplete)
+        size += len(incomplete) * 128
+        if size <= self.size and self.stamp(directory) == stamp:
+            while self.items and self.bytes + size > self.size:
+                self.bytes -= self.items.popitem(last=False)[1][2]
+            self.items[directory] = stamp, text, size, incomplete
+            self.bytes += size
+        return found

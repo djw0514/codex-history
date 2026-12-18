@@ -4,7 +4,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-from . import archives
+from . import __version__, archives
 from .details import inspect_items
 from .dialogs import modal, button, BG, SUB, FG, KEY, FONT
 from .theme import apply_theme
@@ -125,7 +125,7 @@ def edit_project(app):
 
 
 def settings(app):
-    win = modal(app.root, "设置与数据 · Codex History 2.1.1")
+    win = modal(app.root, f"设置与数据 · Codex History {__version__}")
     prefs = app.registry.prefs
     heading(win, "外观与自动刷新")
     dark = tk.BooleanVar(value=prefs["dark"])
@@ -174,7 +174,7 @@ def settings(app):
         answer = messagebox.askyesnocancel(
             "恢复可信的本地备份",
             "将新增只读历史副本，保留已有记录和登录状态。\n\n"
-            "同时恢复主题、定时设置与缺失的项目配置吗？\n"
+            "同时恢复主题、定时设置、新账号的代理默认值与缺失的项目配置吗？\n"
             "选“否”只导入历史、标签、备注和交接关联。",
             parent=win, default="cancel")
         if answer is None:

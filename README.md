@@ -1,12 +1,12 @@
-# Codex History 2.1.1
+# Codex History 2.1.3
 
 在 Windows 上集中浏览已接入的本地 Codex 会话。每个独立账号有自己的登录目录。选中 A 的记录后，可在同一项目目录用 B 新建会话，带入自己审阅过的文字。
 
-## 2.1.1 界面
+## 界面预览
 
 [浅色界面](docs/ui-2.1.1-light.png) · [深色界面](docs/ui-2.1.1-dark.png) · [交接窗口](docs/ui-2.1.1-handoff.png)
 
-截图使用模拟项目与账号。顶部账号框切换本次使用的身份，旁边的刷新图标重新检查登录和额度。右上角的月亮或太阳切换主题，齿轮打开设置与数据管理。
+2.1.3 沿用 2.1.1 的主窗口布局，在账号管理中新增系统代理开关和网络诊断。截图使用模拟项目与账号。顶部账号框切换本次使用的身份，旁边的刷新图标重新检查登录和额度。右上角的月亮或太阳切换主题，齿轮打开设置与数据管理。
 
 - 左栏按项目、最近使用、收藏、历史来源和创建者筛选。项目目录旁的齿轮用于管理所选项目。
 - 中栏用双行显示会话标题、创建者、更新时间及运行状态。点击组名可折叠。用上下方向键浏览，左右方向键可进入项目组或返回组名。选择 **分组** 切换分组与平铺。
@@ -14,9 +14,9 @@
 
 ## 安装与升级
 
-本地构建产物在 `dist/v2.1.1/`。安装版 `CodexHistory-2.1.1-windows-x64.msi` 为当前 Windows 用户安装，注册桌面和开始菜单入口。免安装版 `CodexHistory-2.1.1-windows-x64.exe` 可直接运行。两者都含 Python、Tk、SQLite 和 Pillow，均未进行代码签名。请用 `Get-FileHash -Algorithm SHA256` 对照同目录的 `SHA256SUMS.txt`。已发布的版本可在 [GitHub Releases](https://github.com/djw0514/codex-history/releases) 查看，本地构建不会自动发布。
+本地构建产物在 `dist/v2.1.3/`。安装版 `CodexHistory-2.1.3-windows-x64.msi` 为当前 Windows 用户安装，注册桌面和开始菜单入口。免安装版 `CodexHistory-2.1.3-windows-x64.exe` 可直接运行。两者都含 Python、Tk、SQLite 和 Pillow，均未进行代码签名。请用 `Get-FileHash -Algorithm SHA256` 对照同目录的 `SHA256SUMS.txt`。已发布的版本可在 [GitHub Releases](https://github.com/djw0514/codex-history/releases) 查看，本地构建不会自动发布。
 
-从 2.0.0 或 2.1.0 升级保留原来的登记文件、账号目录和历史。先关闭旧窗口，保留自定义入口的副本，再运行 MSI。在 Windows 设置里卸载不会删除用户数据。版本变化见[更新日志](CHANGELOG.md)，原方案见[预研报告](docs/multi-account-feasibility.md)。
+从 2.0.0、2.1.0、2.1.1 或 2.1.2 升级保留原来的登记文件、账号目录和历史。先关闭旧窗口，保留自定义入口的副本，再运行 MSI。在 Windows 设置里卸载不会删除用户数据。版本变化见[更新日志](CHANGELOG.md)，原方案见[预研报告](docs/multi-account-feasibility.md)。
 
 本地预览、筛选和备份无需登录。登录、查询用量、打开终端和交接需要 PATH 中可用的官方 Codex CLI，支持原生 `codex.exe` 和标准 Windows npm 安装。2.1.0 已用 CLI `0.177.4` 做隔离联调。若缺少所需协议方法，请先检查 CLI 版本。未完成真实账号 OAuth 和线上配额的验收。
 
@@ -27,6 +27,13 @@
 3. **账号管理 → 全部检查** 查询所有可运行来源。顶部显示当前状态和可用额度，选中账号可查看脱敏邮箱、套餐、工作区、上次检查时间、用量窗口、预计重置时间、余额和累计 Token。时间按本机时区显示。设置中可调整默认 300 秒的检查周期，设为 0 关闭。
 4. 检查使用 [Codex App Server](https://learn.chatgpt.com/docs/app-server) 的 `account/read`、`account/rateLimits/read` 和 `account/usage/read`。只展示当前 CLI 和账号实际返回的字段。窗口剩余比例从已用百分比换算。未知值显示“暂不可用”。任一窗口已用至少 90% 时提示，达到限额、登录失效或身份改变时由用户决定下一步。不会自动换号，也不会消耗重置额度。离线时缓存身份不能证明云端授权仍然有效。
 5. **退出登录** 只作用于选中的独立账号，会影响使用该目录的终端。**移除** 取消登记及相关交接关联，保留磁盘文件和登录状态。**恢复账号** 发现未登记的独立目录，重新命名并核对登录。若要彻底退出，请先退出再移除。
+
+### 系统代理与网络诊断
+
+- **账号管理 → 使用系统代理** 控制所选独立账号的 `features.respect_system_proxy`。**新账号默认开启** 初始为选中状态，只影响以后添加的账号。**应用到全部账号** 会在确认后将选中的开关状态同步到所有已登记的独立账号。
+- 启动程序和恢复独立账号时，自动补齐缺失的开关，保留已有的 `true` 或 `false`。修改前将原文件保存在同一账号目录的 `config.toml.proxy.bak`，只保留最近一次修改前的副本。副本可能包含私人配置，请妥善保管。无法安全修改的配置会跳过并提示。默认 CLI 和只读来源不参与修改。
+- 登录、额度检查、新建、继续、复制恢复命令和接手项目都使用对应账号的 `CODEX_HOME`。修改后需要重新打开已有的 Codex 终端。程序不会改动 Windows 代理设置或固定代理端口。
+- **账号管理 → 测试网络连接** 会读取 Windows 代理状态，检查本机代理端口，并在后台运行所选账号的 `codex doctor --network-only --json`。已用 Codex CLI 0.179.0 验证。HTTPS 可达时仍可能出现 WebSocket 握手失败。收到 HTTP 401 表示认证未通过，请检查登录状态。
 
 ## 接手项目
 
@@ -65,7 +72,7 @@
 
 ## 从源码运行
 
-需要 Windows、带 Tkinter 和 SQLite 的 Python 3.10 或更高版本。图片缩略图需要 Pillow，其他功能使用 Python 标准库。自动识别 `config.toml` 中的 `sqlite_home` 需要 Python 3.11 或更高版本。旧版可手动接入数据库目录。
+需要 Windows、带 Tkinter 和 SQLite 的 Python 3.10 或更高版本。图片缩略图需要 Pillow。Python 3.11 及以上使用标准库读取 TOML。使用 Python 3.10 时请额外运行 `python -m pip install tomli`，以支持代理设置和自动识别 `sqlite_home`。
 
 在项目根目录打开 PowerShell，运行下面的命令。
 
@@ -92,6 +99,7 @@ python -I -B .
 | --- | --- |
 | `__main__.py` | 启动窗口或终端子进程 |
 | `codex_history/profiles.py` | 管理独立目录、本地登记和交接关联 |
+| `codex_history/proxy.py`、`network.py` | 独立账号系统代理配置、Windows 代理检测与 CLI 网络诊断 |
 | `codex_history/accounts.py`、`usage.py` | CLI 登录、身份检查与新会话交接 |
 | `codex_history/storage.py` | 只读汇总数据库和旧版会话、搜索正文 |
 | `codex_history/ui.py`、`dialogs.py` | Tkinter 主窗口、筛选、登录和交接确认 |
@@ -123,4 +131,4 @@ python -B scripts/build_msi.py
 .\scripts\verify_msi.ps1
 ```
 
-生成文件在 `dist/v<版本号>/`，构建和验证中间文件在 `build/`。验证脚本使用 Windows Installer 的管理解包模式，核对 MSI 中的程序与免安装版是否一致，不向系统注册应用。发布工作流由版本标签触发，标签需与 `scripts/build_exe.py` 中的版本一致，例如 `v2.1.1`。
+生成文件在 `dist/v<版本号>/`，构建和验证中间文件在 `build/`。验证脚本使用 Windows Installer 的管理解包模式，核对 MSI 中的程序与免安装版是否一致，不向系统注册应用。发布工作流由版本标签触发，标签需与 `codex_history/__init__.py` 中的版本一致，例如 `v2.1.3`。

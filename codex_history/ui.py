@@ -11,7 +11,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
 from .accounts import handoff, inspect_account, StagingError
-from . import panels
+from . import __version__, panels
 from .runtime import Terminals, decorate, filter_date, is_locked, lock_path, project_key
 from .monitor import Monitor
 from .theme import markdown, LINE, MUTED, SOFT, style_color
@@ -57,7 +57,7 @@ class Browser(Monitor):
         self.grouped = tk.BooleanVar(value=True)
         self.deep = tk.BooleanVar()
         self.term = tk.StringVar()
-        root.title("Codex History 2.1.1")
+        root.title(f"Codex History {__version__}")
         root.configure(bg="white")
         w, h = root.winfo_screenwidth(), root.winfo_screenheight()
         self.scale = max(1, root.winfo_fpixels("1i") / 96)
@@ -139,7 +139,7 @@ class Browser(Monitor):
         divider(footer, "left", pady=7)
         self.status = tk.Label(footer, font=(FONT, 9), fg=SUB, bg=BG, anchor="w", width=1)
         self.status.pack(side="left", fill="x", expand=True, padx=self.px(14))
-        tk.Label(footer, text="Codex History   2.1.1", font=("Segoe UI", 9),
+        tk.Label(footer, text=f"Codex History   {__version__}", font=("Segoe UI", 9),
                  fg=MUTED, bg=BG).pack(side="right", padx=self.px(16))
 
     def switch_theme(self):

@@ -2,8 +2,10 @@
 
 from datetime import datetime
 import time
+from tkinter import messagebox
 
 from .accounts import inspect_account, LoginExpired
+from .proxy import apply_proxy
 from .runtime import scan
 from .storage import catalog
 from .theme import apply_theme, markdown_style
@@ -21,9 +23,21 @@ class Monitor:
     def start_monitor(self):
         self.account_due = self.history_due = 0
         self.background(self.registry.discover, self.show_retained)
+        managed = [p for p in self.registry.sources if p.managed]
+        if managed and not self.registry.read_only:
+            # Finish the one-time edits before any login check or console can load the file.
+            self.task("正在检查独立账号的代理设置…", lambda: apply_proxy(managed),
+                      lambda result: self._start_polling(result[1]),
+                      lambda _: self._start_polling(["请在账号管理中检查系统代理设置。"]))
+        else:
+            self._start_polling()
+
+    def _start_polling(self, errors=()):
         if not self.registry.prefs["watch"]:
             self.reload()
         self.tick()
+        if errors:
+            messagebox.showwarning("部分账号的代理配置未更新", "\n".join(errors), parent=self.root)
 
     def show_retained(self, homes, error):
         if homes and not self.registry.read_only:

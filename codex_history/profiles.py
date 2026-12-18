@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
+from .proxy import feature_table
 from .storage import codex_home, managed_default, UID
 
 
@@ -68,8 +69,9 @@ def clean_projects(data):
 
 def clean_prefs(data):
     prefs = {}
-    if isinstance(data.get("dark"), bool):
-        prefs["dark"] = data["dark"]
+    for name in ("dark", "proxy_new"):
+        if isinstance(data.get(name), bool):
+            prefs[name] = data[name]
     for name, low in (("refresh", 60), ("watch", 3)):
         n = data.get(name)
         if type(n) is int and (n == 0 or low <= n <= 86400):
@@ -92,7 +94,7 @@ class Registry:
         self.active = self.default.key
         self.links = {}
         self.notes, self.projects = {}, {}
-        self.prefs = {"dark": False, "refresh": 300, "watch": 8}
+        self.prefs = {"dark": False, "refresh": 300, "watch": 8, "proxy_new": True}
         self._saved = None
         self.read_only = fallback
         self.unavailable = []
@@ -252,9 +254,10 @@ class Registry:
         key = uuid4().hex
         home = self._managed_home(key)
         home.mkdir(parents=True)
-        # Only write a fresh profile. Never edit existing Codex settings or copy login files.
+        # All CLI entry points use this home, including the very first login.
         with (home / "config.toml").open("x", encoding="utf8") as config:
-            config.write('cli_auth_credentials_store = "auto"\nforced_login_method = "chatgpt"\n')
+            config.write('cli_auth_credentials_store = "auto"\nforced_login_method = "chatgpt"\n\n')
+            config.write(feature_table(self.prefs["proxy_new"]))
         profile = Profile(key, name, home, "managed")
         self._save({**self.profiles, key: profile}, self.active, self.links)
         return profile

@@ -11,10 +11,11 @@ import subprocess
 from threading import Thread
 import time
 
+from . import __version__
 from .storage import UID, database_dir
 from .usage import NA, Quota
 from .continuity import validate_text
-from .terminal import child_env, find_cli, spawn_cli
+from .terminal import child_env, direct_cli, find_cli, spawn_cli
 
 class LoginExpired(ValueError):
     """Only an explicit authentication rejection establishes login failure."""
@@ -120,13 +121,7 @@ def change_login(profile, login, cancel=None, timeout=300):
     cancel = cancel or _cancel.get()
     action = "login" if login else "logout"
     flags = subprocess.CREATE_NEW_CONSOLE if login else subprocess.CREATE_NO_WINDOW
-    cli = find_cli()
-    # For interactive npm installs, prefer a direct child so cancellation terminates the CLI.
-    if len(cli) == 2:
-        vendor = Path(cli[1]).parents[1] / "node_modules/@openai/codex-win32-x64/vendor"
-        native = vendor / "x86_64-pc-windows-msvc/bin/codex.exe"
-        if native.is_file():
-            cli = [str(native)]
+    cli = direct_cli(find_cli())
     process = spawn_cli([*cli, action], env=child_env(profile.home), cwd=Path.home(),
                         creationflags=flags)
     end = time.monotonic() + (timeout if login else 30)
@@ -144,6 +139,31 @@ def change_login(profile, login, cancel=None, timeout=300):
             continue
     if result != 0:
         raise ValueError("登录已取消或未完成，请重试。" if login else "退出登录失败，请检查 CLI。")
+
+
+def network_checks(profile, timeout=45):
+    """Run the selected account's network probes. Never forward raw CLI output to Tk."""
+    _validate(profile)
+    cli = direct_cli(find_cli())
+    process = spawn_cli(
+        [*cli, "doctor", "--network-only", "--json"],
+        env=child_env(profile.home), cwd=Path.home(), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        process.kill()
+        process.communicate()
+        raise ValueError("网络诊断超时，请检查系统代理和网络连接。") from exc
+    # The CLI can return warnings even with exit code 0. Read individual check results.
+    try:
+        checks = json.loads(output)["checks"]
+        if not isinstance(checks, dict) or not any(k.startswith("network.") for k in checks):
+            raise ValueError()
+        return checks
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise ValueError("没有收到网络检测结果，请检查 CLI 版本和账号配置。") from exc
 
 
 def _read_responses(stream, responses):
@@ -180,7 +200,7 @@ class Server:
         self.reader.start()
         try:
             init = self.call("initialize", {"clientInfo": {
-                "name": "codex_history", "title": "Codex History", "version": "2.1.1",
+                "name": "codex_history", "title": "Codex History", "version": __version__,
             }})
             reported = init.get("codexHome")
             if not reported or Path(reported).resolve() != self.profile.home.resolve():

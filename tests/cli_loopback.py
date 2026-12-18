@@ -82,7 +82,10 @@ def exercise(base, service):
     managed = [reg.create("profile1"), reg.create("profile2")]
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert all(not identity.method for identity in pool.map(accounts.inspect_account, managed))
-    print("Both new managed homes reported signed out.")
+    with accounts.Server(managed[0]) as cli:
+        config = cli.call("config/read", {"includeLayers": False})["config"]
+        assert config["features"]["respect_system_proxy"] is True
+    print("Managed homes reported signed out. App Server loaded the system proxy feature.")
     project = base / "project test"
     project.mkdir()
     a, b = [simulated_home(base, name, service.server_port) for name in ("A", "B")]
@@ -139,6 +142,8 @@ if __name__ == "__main__":
     base = ROOT / "build" / ("cli-test-" + uuid4().hex)
     base.mkdir(parents=True)
     os.environ.pop("CODEX_SQLITE_HOME", None)
+    # The fixture listens only on loopback. Keep synthetic requests out of any machine proxy.
+    os.environ["NO_PROXY"] = ",".join(filter(None, (os.environ.get("NO_PROXY"), "127.0.0.1,localhost,::1")))
     with ExitStack() as stack:
         service = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Fixture))
         service.approved, service.rejected = threading.Event(), threading.Event()

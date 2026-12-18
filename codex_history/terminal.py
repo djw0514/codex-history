@@ -34,6 +34,16 @@ def find_cli():
     raise FileNotFoundError("在 PATH 里找不到 Codex CLI。请检查安装，或复制恢复命令后手动运行。")
 
 
+def direct_cli(cli):
+    """Prefer the npm package's direct child for tasks that may be cancelled or timed out."""
+    if len(cli) == 2:
+        vendor = Path(cli[1]).parents[1] / "node_modules/@openai/codex-win32-x64/vendor"
+        native = vendor / "x86_64-pc-windows-msvc/bin/codex.exe"
+        if native.is_file():
+            return [str(native)]
+    return cli
+
+
 def codex_args(ident, folder):
     if not Path(folder).is_absolute() or not Path(folder).is_dir():
         raise ValueError("工作目录无效。")
@@ -45,6 +55,7 @@ def codex_args(ident, folder):
 
 
 def child_env(home=None):
+    """Use the account's own config.toml for proxy policy without changing system settings."""
     env = os.environ.copy()
     # The bundled Tcl/Tk scripts match only the bundled interpreter. A terminal
     # can also outlive the temporary PyInstaller directory it inherited.

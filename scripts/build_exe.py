@@ -6,7 +6,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2.1.1"
+sys.path.insert(0, str(ROOT))
+from codex_history import __version__ as VERSION
+
 NAME = f"CodexHistory-{VERSION}-windows-x64"
 DIST = ROOT / "dist" / f"v{VERSION}"
 

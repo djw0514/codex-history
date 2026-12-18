@@ -13,8 +13,11 @@ from .privacy import redact
 
 try:
     import tomllib
-except ImportError:  # Python 3.10 can attach a database folder explicitly.
-    tomllib = None
+except ImportError:  # Python 3.10
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
 
 UID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 KINDS = ("交互会话", "自动执行", "辅助任务", "全部记录")

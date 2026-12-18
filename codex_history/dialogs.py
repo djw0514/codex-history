@@ -9,6 +9,8 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 from .accounts import cancellable_login, change_login, inspect_account
 from .continuity import transcript, summarize, last_rounds, trim, estimate, validate_text, budget
 from .details import inspect_items
+from .network import diagnose, system_proxy
+from .proxy import apply_proxy, proxy_enabled, set_proxy
 from .theme import apply_theme, BG, FG, SUB, KEY, FONT, LINE, SOFT, MUTED, style_color
 from .widgets import Action, Scrollbar, divider
 from .storage import preview
@@ -45,6 +47,7 @@ class AccountManager:
         self.win = modal(app.root, "管理账号与历史来源")
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.busy = False
+        self.testing = False
         self.cancel = threading.Event()
         self.app.manager = self
         top = tk.Frame(self.win, bg=BG)
@@ -78,9 +81,10 @@ class AccountManager:
         self.usage.configure(yscrollcommand=track.set)
         track.pack(side="right", fill="y")
         self.usage.pack(fill="both", expand=True)
+        self.actions = {}
+        self.network_controls()
         bar = tk.Frame(self.win, bg=BG)
         bar.pack(fill="x", padx=16, pady=(0, 14))
-        self.actions = {}
         for label, func in (("切换使用", self.use), ("检查登录", self.check),
                             ("登录", self.login), ("退出登录", self.logout),
                             ("改名", self.rename), ("移除", self.remove)):
@@ -93,9 +97,26 @@ class AccountManager:
         self.refresh(self.registry.current.key)
 
     def close(self):
-        if not self.busy:
+        if not self.busy or self.testing:
             self.app.manager = None
             self.win.destroy()
+
+    def network_controls(self):
+        row = tk.Frame(self.win, bg=BG)
+        row.pack(fill="x", padx=16, pady=(0, 10))
+        self.proxy = tk.BooleanVar(master=self.win)
+        self.proxy_new = tk.BooleanVar(master=self.win, value=self.registry.prefs["proxy_new"])
+        for label, var, command in (("使用系统代理", self.proxy, self.save_proxy),
+                                    ("新账号默认开启", self.proxy_new, self.new_proxy_default)):
+            self.actions[label] = tk.Checkbutton(row, text=label, variable=var, command=command,
+                                                 bg=BG, fg=FG, font=(FONT, 10))
+            self.actions[label].pack(side="left", padx=(0, 8))
+        self.system = tk.Label(row, bg=BG, fg=SUB, font=(FONT, 9), anchor="w", width=1)
+        self.system.pack(side="left", fill="x", expand=True)
+        for label, func in (("测试网络连接", self.test_network),
+                            ("应用到全部账号", lambda: self.save_proxy(all_accounts=True))):
+            self.actions[label] = button(row, label, func)
+            self.actions[label].pack(side="right", padx=(6, 0))
 
     def refresh(self, key):
         self.tree.delete(*self.tree.get_children())
@@ -120,10 +141,19 @@ class AccountManager:
             return
         tips = {
             "default": "默认目录可用于继续原会话。请在原 CLI 中管理它的登录。",
-            "managed": "每个账号独立登录。退出登录会保留记录，移除也不会删除目录。",
+            "managed": "退出登录或移除账号会保留记录。代理设置在下次启动 Codex 时生效。",
             "archive": "恢复的只读副本。可导出文字或在新会话接手项目。",
             "history": "仅汇总本地历史。选中会话后可用其他已登录账号接手项目。",
         }
+        can_edit = p.managed and not self.registry.read_only
+        self.system.config(text="Windows　" + system_proxy()[0])
+        self.proxy.set(False)
+        if p.runnable:
+            try:
+                self.proxy.set(proxy_enabled(p) is True)
+            except (OSError, ValueError, RuntimeError):
+                can_edit = False
+                tips[p.kind] = "无法读取代理设置，请检查 config.toml 或点击“测试网络连接”。"
         self.detail.config(text=f"{p.home}\n{tips[p.kind]}")
         self.usage.config(state="normal")
         self.usage.delete("1.0", "end")
@@ -133,11 +163,68 @@ class AccountManager:
             desc += "\n" + info.quota.detail
         self.usage.insert("1.0", desc if p.runnable else "只读来源不检查登录状态。")
         self.usage.config(state="disabled")
+        enabled = {"切换使用": p.runnable, "检查登录": p.runnable,
+                   "登录": p.managed, "退出登录": p.managed,
+                   "改名": p != self.registry.default, "移除": p != self.registry.default,
+                   "使用系统代理": can_edit, "新账号默认开启": not self.registry.read_only,
+                   "应用到全部账号": can_edit, "测试网络连接": p.runnable and not self.registry.read_only}
         for label, control in self.actions.items():
-            enabled = {"切换使用": p.runnable, "检查登录": p.runnable,
-                       "登录": p.managed, "退出登录": p.managed,
-                       "改名": p != self.registry.default, "移除": p != self.registry.default}
             control.config(state="normal" if enabled[label] else "disabled")
+
+    def new_proxy_default(self):
+        self.app.save(lambda: self.registry.preferences(proxy_new=self.proxy_new.get()))
+        self.proxy_new.set(self.registry.prefs["proxy_new"])
+
+    def _begin(self, profile, text):
+        self.busy = True
+        for control in self.actions.values():
+            control.config(state="disabled")
+        self.detail.config(text=profile.name + "　" + text)
+
+    def save_proxy(self, all_accounts=False):
+        p = self.selected
+        if self.busy or not p or not p.managed or self.registry.read_only:
+            return
+        enabled = self.proxy.get()
+        targets = [p]
+        if all_accounts:
+            targets = [other for other in self.registry.sources if other.managed]
+            action = "开启" if enabled else "关闭"
+            if not messagebox.askokcancel(
+                    "批量设置系统代理", f"对 {len(targets)} 个独立账号全部{action}系统代理？\n"
+                    "将覆盖这些账号已有的代理开关，默认 CLI 和只读来源保持原样。",
+                    parent=self.win, default="cancel"):
+                return
+        self._begin(p, "正在保存代理设置…")
+
+        def done(result, error):
+            self.busy = False
+            self.refresh(p.key)
+            count, failures = result if not error else (0, ["请检查账号目录和文件权限。"])
+            if failures:
+                messagebox.showwarning("代理设置未全部保存", "\n".join(failures), parent=self.win)
+            elif all_accounts:
+                messagebox.showinfo("系统代理", f"已修改 {count} 个独立账号。重新打开 Codex 终端后生效。",
+                                    parent=self.win)
+
+        self.app.background(lambda: apply_proxy(targets, enabled), done)
+
+    def test_network(self):
+        p = self.selected
+        if not p or not p.runnable or self.busy or self.registry.read_only:
+            return
+        self.testing = True
+        self._begin(p, "正在通过 Codex 检测网络连接，可关闭此窗口…")
+
+        def done(report, error):
+            if self.app.manager is not self:
+                return
+            self.testing = self.busy = False
+            self.refresh(p.key)
+            messagebox.showinfo("网络诊断 · " + p.name, "网络检测失败，请检查 CLI 和代理设置。"
+                                if error else report, parent=self.win)
+
+        self.app.background(lambda: diagnose(p), done)
 
     def mutate(self, operation):
         try:
@@ -216,7 +303,7 @@ class AccountManager:
             else:
                 profile = self.mutate(lambda: self.registry.restore_profile(path.name, name))
                 if profile:
-                    self.run(profile, None)
+                    self.run(profile, None, restored=True)
         button(dlg, "确认接入", choose, True).pack(pady=12)
         apply_theme(dlg, self.registry.prefs["dark"])
         self.win.wait_window(dlg)
@@ -251,19 +338,18 @@ class AccountManager:
         ):
             self.run(p, False)
 
-    def run(self, p, login):
-        self.busy = True
+    def run(self, p, login, *, restored=False):
         self.cancel.clear()
         self.app.invalidate(p.key)
         if login:
             self.cancel_btn.pack(side="right")
-        for control in self.actions.values():
-            control.config(state="disabled")
         info = {None: "正在核对登录状态…", True: "请在浏览器核对登录账号，5 分钟后超时。",
                 False: "正在退出登录…"}
-        self.detail.config(text=p.name + "　" + info[login])
+        self._begin(p, info[login])
 
         def work():
+            if restored:
+                set_proxy(p)
             if login is not None:
                 with cancellable_login(self.cancel):
                     change_login(p, login)

@@ -44,6 +44,9 @@ class Browser(Monitor):
         self.stamp = None
         self.generation = 0
         self.terminals = Terminals()
+        self.sandbox_checks = {}
+        self.sandbox_states = {}
+        self.sandbox_due = self.sandbox_epoch = 0
         self.index = TextCache()
         self.raw_rows = {}
         self.dark = self.registry.prefs["dark"]
@@ -165,6 +168,7 @@ class Browser(Monitor):
         self.source, self.acct, self.project = [
             ttk.Combobox(frame, font=(FONT, 9), state="readonly", width=9) for _ in range(3)]
         self.retained = button(frame, "恢复账号", self.manage)
+        self.old_terminals = button(frame, "旧终端需重开", self.explain_old_terminals)
         for control in (self.acct, self.source):
             control.pack(side="bottom", fill="x", padx=pad, pady=(0, px(11)))
             control.bind("<<ComboboxSelected>>", self.filter)
@@ -874,7 +878,7 @@ class Browser(Monitor):
 
     def launch_terminal(self, ident, folder, profile, key=None):
         process = new_console(ident, folder, profile.home)
-        self.terminals.track(process, folder, key)
+        self.terminals.track(process, folder, key, profile.key)
         self.refresh_running()
 
     def new(self):

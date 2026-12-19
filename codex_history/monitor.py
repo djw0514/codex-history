@@ -5,8 +5,9 @@ import time
 from tkinter import messagebox
 
 from .accounts import inspect_account, LoginExpired
-from .proxy import apply_proxy
 from .runtime import scan
+from .sandbox import prepare_profiles
+from .sandbox_watch import inspect_terminals
 from .storage import catalog
 from .theme import apply_theme, markdown_style
 
@@ -26,18 +27,50 @@ class Monitor:
         managed = [p for p in self.registry.sources if p.managed]
         if managed and not self.registry.read_only:
             # Finish the one-time edits before any login check or console can load the file.
-            self.task("正在检查独立账号的代理设置…", lambda: apply_proxy(managed),
-                      lambda result: self._start_polling(result[1]),
-                      lambda _: self._start_polling(["请在账号管理中检查系统代理设置。"]))
+            self.task("正在检查独立账号的代理和沙箱设置…", lambda: prepare_profiles(managed),
+                      lambda result: self._start_polling(*result),
+                      lambda _: self._start_polling(errors=["请在账号管理中检查代理和沙箱设置。"]))
         else:
             self._start_polling()
 
-    def _start_polling(self, errors=()):
+    def _start_polling(self, checks=None, errors=()):
+        self.sandbox_checks.update(checks or {})
         if not self.registry.prefs["watch"]:
             self.reload()
         self.tick()
         if errors:
-            messagebox.showwarning("部分账号的代理配置未更新", "\n".join(errors), parent=self.root)
+            messagebox.showwarning("部分账号配置未更新", "\n".join(errors), parent=self.root)
+
+    def check_terminals(self):
+        self.sandbox_due = time.monotonic() + 30
+        self.sandbox_epoch += 1
+        epoch = self.sandbox_epoch
+        profiles, previous = self.registry.sources, self.sandbox_states
+        launches = self.terminals.launches()
+
+        def done(states, error):
+            if error or epoch != self.sandbox_epoch:
+                return
+            self.sandbox_states = states
+            if any(state.stale for state in states.values()):
+                if not self.old_terminals.winfo_manager():
+                    self.old_terminals.pack(side="bottom", fill="x", padx=8, pady=3)
+            else:
+                self.old_terminals.pack_forget()
+            if self.manager and not self.manager.busy and self.manager.selected:
+                self.manager.show_sandbox(self.manager.selected)
+
+        self.background(lambda: inspect_terminals(profiles, previous, launches), done)
+
+    def explain_old_terminals(self):
+        names = [p.name for p in self.registry.sources
+                 if p.key in self.sandbox_states and self.sandbox_states[p.key].stale]
+        if names:
+            messagebox.showinfo(
+                "旧终端需重开", "以下账号有终端早于配置更新启动，可能仍在使用旧沙箱。\n\n"
+                + "、".join(names) + "\n\n请等任务完成后退出旧终端，再从历史中继续原会话。",
+                parent=self.root)
+        self.check_terminals()
 
     def show_retained(self, homes, error):
         if homes and not self.registry.read_only:
@@ -50,6 +83,8 @@ class Monitor:
         now = time.monotonic()
         poll = self.registry.prefs["refresh"]
         watch = self.registry.prefs["watch"]
+        if now >= self.sandbox_due and not self.busy and not (self.manager and self.manager.busy):
+            self.check_terminals()
         if poll and now >= self.account_due and not self.busy:
             self.account_due = now + poll
             self.check_all()

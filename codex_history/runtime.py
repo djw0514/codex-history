@@ -71,15 +71,19 @@ class Terminals:
         self.started = []
         self.external = set()
 
-    def track(self, process, folder, key=None):
-        self.started.append((process, project_key(str(folder)), key))
+    def track(self, process, folder, key=None, profile_key=None):
+        self.started.append((process, project_key(str(folder)), key, profile_key, time.time_ns()))
+
+    def launches(self):
+        self.update()
+        return [(profile, started) for _, _, _, profile, started in self.started if profile]
 
     def update(self):
         self.started = [item for item in self.started if item[0].poll() is None]
 
     def active(self):
         self.update()
-        return self.external | {key for _, _, key in self.started if key}
+        return self.external | {key for _, _, key, _, _ in self.started if key}
 
     def conflicts(self, folder, rows):
         path = project_key(str(folder))

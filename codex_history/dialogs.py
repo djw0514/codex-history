@@ -10,7 +10,8 @@ from .accounts import cancellable_login, change_login, inspect_account
 from .continuity import transcript, summarize, last_rounds, trim, estimate, validate_text, budget
 from .details import inspect_items
 from .network import diagnose, system_proxy
-from .proxy import apply_proxy, proxy_enabled, set_proxy
+from .proxy import apply_proxy, proxy_enabled
+from . import sandbox
 from .theme import apply_theme, BG, FG, SUB, KEY, FONT, LINE, SOFT, MUTED, style_color
 from .widgets import Action, Scrollbar, divider
 from .storage import preview
@@ -83,6 +84,7 @@ class AccountManager:
         self.usage.pack(fill="both", expand=True)
         self.actions = {}
         self.network_controls()
+        self.sandbox_controls()
         bar = tk.Frame(self.win, bg=BG)
         bar.pack(fill="x", padx=16, pady=(0, 14))
         for label, func in (("切换使用", self.use), ("检查登录", self.check),
@@ -118,6 +120,93 @@ class AccountManager:
             self.actions[label] = button(row, label, func)
             self.actions[label].pack(side="right", padx=(6, 0))
 
+    def sandbox_controls(self):
+        row = tk.Frame(self.win, bg=BG)
+        row.pack(fill="x", padx=16, pady=(0, 12))
+        tk.Label(row, text="Windows 沙箱", bg=BG, fg=FG, font=(FONT, 10)).pack(side="left")
+        self.sandbox_picker = ttk.Combobox(row, state="readonly", values=list(sandbox.MODES.values()),
+                                           width=15, font=(FONT, 10))
+        self.sandbox_picker.pack(side="left", padx=10)
+        self.sandbox_picker.bind("<<ComboboxSelected>>", self.choose_sandbox)
+        self.actions["测试 MXC"] = button(row, "测试 MXC", self.test_mxc)
+        self.actions["测试 MXC"].pack(side="right")
+        self.sandbox_status = tk.Label(row, bg=BG, fg=SUB, font=(FONT, 9), width=1, anchor="w")
+        self.sandbox_status.pack(side="left", fill="x", expand=True)
+
+    def show_sandbox(self, p):
+        editable = p.managed and not self.registry.read_only
+        mode, prefer = None, None
+        note = "仅供查看" if not p.runnable else "由默认 CLI 管理"
+        if p.runnable:
+            try:
+                mode, prefer = sandbox.selection(p)
+                if editable:
+                    note = {"mxc": "下次启动使用 MXC", "elevated": "旧版沙箱，可能需要管理员初始化",
+                            "unelevated": "旧版沙箱，网络隔离较弱"}.get(mode, "沿用 CLI 配置")
+                    if prefer is True:
+                        note = "配置已指定优先使用 MXC"
+                    check = self.app.sandbox_checks.get(p.key)
+                    if check:
+                        note = check.message if check.ok else "MXC 检测未通过，点击“测试 MXC”查看详情"
+                    state = self.app.sandbox_states.get(p.key)
+                    if state and state.stale:
+                        note = "旧终端可能仍使用之前的沙箱，请在任务结束后重开"
+            except (OSError, ValueError, RuntimeError):
+                editable, note = False, "无法读取配置，请检查 config.toml"
+        label = sandbox.MODES.get(mode, "未指定" if mode is None else "其他配置")
+        self.sandbox_picker.set(label if p.runnable else "—")
+        self.sandbox_picker.config(state="readonly" if editable else "disabled")
+        self.sandbox_status.config(text=note)
+
+    def choose_sandbox(self, *_):
+        p, index = self.selected, self.sandbox_picker.current()
+        if self.busy or not p or not p.managed or self.registry.read_only or index < 0:
+            return
+        mode = list(sandbox.MODES)[index]
+        self.show_sandbox(p)
+        if self.sandbox_picker.get() == sandbox.MODES[mode]:
+            return
+        note = {"mxc": "将先实测 MXC，通过后保存。", "elevated": "此模式可能需要管理员授权并创建沙箱账号。",
+                "unelevated": "此模式的网络隔离较弱，不支持禁止读取指定路径。"}[mode]
+        if messagebox.askokcancel(
+                "更改 Windows 沙箱", f"将「{p.name}」改为 {sandbox.MODES[mode]}？\n{note}\n"
+                "现有终端保持原设置。请在任务完成后重新打开。", parent=self.win, default="cancel"):
+            self._sandbox_job(p, mode)
+
+    def test_mxc(self):
+        p = self.selected
+        if p and p.managed and not self.registry.read_only and not self.busy:
+            self._sandbox_job(p, None)
+
+    def _sandbox_job(self, p, mode):
+        self.testing = mode is None
+        self._begin(p, "正在测试 MXC…" if mode in (None, "mxc") else "正在保存沙箱设置…")
+
+        def work():
+            return sandbox.probe_mxc(p) if mode is None else sandbox.configure(p, mode)
+
+        def done(check, error):
+            if self.app.manager is not self:
+                return
+            self.testing = self.busy = False
+            if check:
+                self.app.sandbox_checks[p.key] = check
+            elif not error:
+                self.app.sandbox_checks.pop(p.key, None)
+            self.refresh(p.key)
+            if error:
+                reason = str(error) if isinstance(error, ValueError) else "请检查 CLI 和配置文件权限。"
+                messagebox.showerror("沙箱操作未完成", reason, parent=self.win)
+            elif check and not check.ok:
+                messagebox.showwarning("MXC 检测", check.message + "\n已保留原配置。", parent=self.win)
+            elif mode is None:
+                messagebox.showinfo("MXC 检测", "工作区沙箱返回 MXC_OK，退出码为 0。\n原配置未修改。",
+                                    parent=self.win)
+            else:
+                self.app.check_terminals()
+
+        self.app.background(work, done)
+
     def refresh(self, key):
         self.tree.delete(*self.tree.get_children())
         kinds = {"default": "已有 CLI", "managed": "独立账号", "history": "仅查看", "archive": "只读备份"}
@@ -141,7 +230,7 @@ class AccountManager:
             return
         tips = {
             "default": "默认目录可用于继续原会话。请在原 CLI 中管理它的登录。",
-            "managed": "退出登录或移除账号会保留记录。代理设置在下次启动 Codex 时生效。",
+            "managed": "退出登录或移除账号会保留记录。代理与沙箱设置在下次启动 Codex 时生效。",
             "archive": "恢复的只读副本。可导出文字或在新会话接手项目。",
             "history": "仅汇总本地历史。选中会话后可用其他已登录账号接手项目。",
         }
@@ -155,6 +244,7 @@ class AccountManager:
                 can_edit = False
                 tips[p.kind] = "无法读取代理设置，请检查 config.toml 或点击“测试网络连接”。"
         self.detail.config(text=f"{p.home}\n{tips[p.kind]}")
+        self.show_sandbox(p)
         self.usage.config(state="normal")
         self.usage.delete("1.0", "end")
         info = self.app.identities.get(p.key)
@@ -167,7 +257,8 @@ class AccountManager:
                    "登录": p.managed, "退出登录": p.managed,
                    "改名": p != self.registry.default, "移除": p != self.registry.default,
                    "使用系统代理": can_edit, "新账号默认开启": not self.registry.read_only,
-                   "应用到全部账号": can_edit, "测试网络连接": p.runnable and not self.registry.read_only}
+                   "应用到全部账号": can_edit, "测试网络连接": p.runnable and not self.registry.read_only,
+                   "测试 MXC": p.managed and not self.registry.read_only}
         for label, control in self.actions.items():
             control.config(state="normal" if enabled[label] else "disabled")
 
@@ -177,6 +268,7 @@ class AccountManager:
 
     def _begin(self, profile, text):
         self.busy = True
+        self.sandbox_picker.config(state="disabled")
         for control in self.actions.values():
             control.config(state="disabled")
         self.detail.config(text=profile.name + "　" + text)
@@ -235,6 +327,7 @@ class AccountManager:
         self.app.update_profiles()
         self.app.reload()
         if self.app.live:
+            self.app.check_terminals()
             self.app.background(self.registry.discover, self.app.show_retained)
         self.refresh(profile.key if profile else self.registry.current.key)
         return profile
@@ -347,16 +440,26 @@ class AccountManager:
                 False: "正在退出登录…"}
         self._begin(p, info[login])
 
+        reports = {}
+
         def work():
-            if restored:
-                set_proxy(p)
+            if restored or login:
+                checks, errors = sandbox.prepare_profiles([p])
+                reports.update(checks)
+                if errors:
+                    raise ValueError(errors[0])
             if login is not None:
+                if self.cancel.is_set():
+                    raise ValueError("已取消登录。")
                 with cancellable_login(self.cancel):
                     change_login(p, login)
             return inspect_account(p)
 
         def done(identity, error):
             self.busy = False
+            self.app.sandbox_checks.update(reports)
+            if restored or login:
+                self.app.check_terminals()
             self.cancel_btn.pack_forget()
             self.app.record_status(p, identity, error)
             duplicates = [other.name for key, other in self.registry.profiles.items()

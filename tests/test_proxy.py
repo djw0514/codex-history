@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from codex_history import accounts, dialogs, network, proxy, terminal, ui
+from codex_history import accounts, config_edit, dialogs, network, proxy, sandbox, terminal, ui
 from codex_history.profiles import Registry
 from test_history import settle
 
@@ -75,11 +75,11 @@ class ProxyTests(unittest.TestCase):
                          '[profiles.one.features]\nrespect_system_proxy = false\n[features]\n']:
             with self.subTest(original=original):
                 self.config.write_text(original, encoding="utf8")
-                expected = proxy.tomllib.loads(original)
+                expected = config_edit.tomllib.loads(original)
                 for flag in (True, False):
                     self.assertTrue(proxy.set_proxy(self.a, flag))
                     expected.setdefault("features", {})["respect_system_proxy"] = flag
-                    self.assertEqual(proxy.tomllib.loads(self.config.read_text(encoding="utf8")), expected)
+                    self.assertEqual(config_edit.tomllib.loads(self.config.read_text(encoding="utf8")), expected)
 
     def test_partial_failure_read_only_and_missing_file(self):
         external = self.root / "external"
@@ -116,14 +116,14 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(original.read_bytes(), b"# default")
         self.config.unlink()
         self.config.write_bytes(b"# old")
-        write = proxy._write
+        write = config_edit._write
 
         def concurrent(path, raw, **kwargs):
             write(path, raw, **kwargs)
             if path == self.backup:
                 self.config.write_bytes(b"# updated elsewhere")
 
-        with patch.object(proxy, "_write", side_effect=concurrent), self.assertRaises(ValueError):
+        with patch.object(config_edit, "_write", side_effect=concurrent), self.assertRaises(ValueError):
             proxy.set_proxy(self.a)
         self.assertEqual(self.config.read_bytes(), b"# updated elsewhere")
 
@@ -135,8 +135,9 @@ class ProxyTests(unittest.TestCase):
         root, app = self.window()
         observed = []
         inspect.side_effect = lambda p: observed.append(proxy.proxy_enabled(p)) or accounts.Identity("")
-        app.start_monitor()
-        settle(root, app)
+        with patch.object(sandbox, "probe_mxc", return_value=sandbox.Check(True, "ok")):
+            app.start_monitor()
+            settle(root, app)
         self.assertEqual(observed, [True, False])
         self.assertEqual(self.backup.read_bytes(), b"# old")
 
@@ -219,9 +220,11 @@ class ProxyTests(unittest.TestCase):
         restored = self.reg.restore_profile(self.a.key, "恢复")
         observed = []
         inspect.side_effect = lambda p: observed.append(proxy.proxy_enabled(p)) or accounts.Identity("")
-        manager.run(restored, None, restored=True)
-        settle(root, app)
+        with patch.object(sandbox, "probe_mxc", return_value=sandbox.Check(True, "ok")):
+            manager.run(restored, None, restored=True)
+            settle(root, app)
         self.assertEqual(observed, [True])
+        self.assertEqual(sandbox.selection(restored)[0], "mxc")
         manager.close()
 
     def test_proxy_addresses_and_local_port_failure(self):

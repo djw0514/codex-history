@@ -1,4 +1,4 @@
-# Codex History 2.1.3
+# Codex History 2.1.4
 
 在 Windows 上集中浏览已接入的本地 Codex 会话。每个独立账号有自己的登录目录。选中 A 的记录后，可在同一项目目录用 B 新建会话，带入自己审阅过的文字。
 
@@ -6,7 +6,7 @@
 
 [浅色界面](docs/ui-2.1.1-light.png) · [深色界面](docs/ui-2.1.1-dark.png) · [交接窗口](docs/ui-2.1.1-handoff.png)
 
-2.1.3 沿用 2.1.1 的主窗口布局，在账号管理中新增系统代理开关和网络诊断。截图使用模拟项目与账号。顶部账号框切换本次使用的身份，旁边的刷新图标重新检查登录和额度。右上角的月亮或太阳切换主题，齿轮打开设置与数据管理。
+2.1.4 沿用 2.1.1 的主窗口布局，在账号管理中新增 Windows 沙箱选择与 MXC 测试。截图使用模拟项目与账号。顶部账号框切换本次使用的身份，旁边的刷新图标重新检查登录和额度。右上角的月亮或太阳切换主题，齿轮打开设置与数据管理。
 
 - 左栏按项目、最近使用、收藏、历史来源和创建者筛选。项目目录旁的齿轮用于管理所选项目。
 - 中栏用双行显示会话标题、创建者、更新时间及运行状态。点击组名可折叠。用上下方向键浏览，左右方向键可进入项目组或返回组名。选择 **分组** 切换分组与平铺。
@@ -14,11 +14,11 @@
 
 ## 安装与升级
 
-本地构建产物在 `dist/v2.1.3/`。安装版 `CodexHistory-2.1.3-windows-x64.msi` 为当前 Windows 用户安装，注册桌面和开始菜单入口。免安装版 `CodexHistory-2.1.3-windows-x64.exe` 可直接运行。两者都含 Python、Tk、SQLite 和 Pillow，均未进行代码签名。请用 `Get-FileHash -Algorithm SHA256` 对照同目录的 `SHA256SUMS.txt`。已发布的版本可在 [GitHub Releases](https://github.com/djw0514/codex-history/releases) 查看，本地构建不会自动发布。
+本地构建产物在 `dist/v2.1.4/`。安装版 `CodexHistory-2.1.4-windows-x64.msi` 为当前 Windows 用户安装，注册桌面和开始菜单入口。免安装版 `CodexHistory-2.1.4-windows-x64.exe` 可直接运行。两者都含 Python、Tk、SQLite 和 Pillow，均未进行代码签名。请用 `Get-FileHash -Algorithm SHA256` 对照同目录的 `SHA256SUMS.txt`。已发布的版本可在 [GitHub Releases](https://github.com/djw0514/codex-history/releases) 查看，本地构建不会自动发布。
 
-从 2.0.0、2.1.0、2.1.1 或 2.1.2 升级保留原来的登记文件、账号目录和历史。先关闭旧窗口，保留自定义入口的副本，再运行 MSI。在 Windows 设置里卸载不会删除用户数据。版本变化见[更新日志](CHANGELOG.md)，原方案见[预研报告](docs/multi-account-feasibility.md)。
+从 2.0.0、2.1.0、2.1.1、2.1.2 或 2.1.3 升级保留原来的登记文件、账号目录和历史。先关闭旧窗口，保留自定义入口的副本，再运行 MSI。在 Windows 设置里卸载不会删除用户数据。版本变化见[更新日志](CHANGELOG.md)，原方案见[预研报告](docs/multi-account-feasibility.md)。
 
-本地预览、筛选和备份无需登录。登录、查询用量、打开终端和交接需要 PATH 中可用的官方 Codex CLI，支持原生 `codex.exe` 和标准 Windows npm 安装。2.1.0 已用 CLI `0.177.4` 做隔离联调。若缺少所需协议方法，请先检查 CLI 版本。未完成真实账号 OAuth 和线上配额的验收。
+本地预览、筛选和备份无需登录。登录、查询用量、打开终端和交接需要 PATH 中可用的官方 Codex CLI，支持原生 `codex.exe` 和标准 Windows npm 安装。2.1.4 已用 CLI `0.179.0` 做隔离联调。若缺少所需协议方法，请先检查 CLI 版本。未完成真实账号 OAuth 和线上配额的验收。
 
 ## 账号与状态
 
@@ -27,6 +27,13 @@
 3. **账号管理 → 全部检查** 查询所有可运行来源。顶部显示当前状态和可用额度，选中账号可查看脱敏邮箱、套餐、工作区、上次检查时间、用量窗口、预计重置时间、余额和累计 Token。时间按本机时区显示。设置中可调整默认 300 秒的检查周期，设为 0 关闭。
 4. 检查使用 [Codex App Server](https://learn.chatgpt.com/docs/app-server) 的 `account/read`、`account/rateLimits/read` 和 `account/usage/read`。只展示当前 CLI 和账号实际返回的字段。窗口剩余比例从已用百分比换算。未知值显示“暂不可用”。任一窗口已用至少 90% 时提示，达到限额、登录失效或身份改变时由用户决定下一步。不会自动换号，也不会消耗重置额度。离线时缓存身份不能证明云端授权仍然有效。
 5. **退出登录** 只作用于选中的独立账号，会影响使用该目录的终端。**移除** 取消登记及相关交接关联，保留磁盘文件和登录状态。**恢复账号** 发现未登记的独立目录，重新命名并核对登录。若要彻底退出，请先退出再移除。
+
+### Windows 沙箱
+
+- 在 **账号管理** 中选择独立账号，查看 **Windows 沙箱**。添加、恢复或启动时，程序会为尚未选择沙箱的独立账号测试 MXC，成功后设置 `windows.sandbox = "mxc"`。已设置沙箱、`features.prefer_mxc` 或命名配置中的沙箱选项时保留原选择。默认 CLI、外部来源和只读备份不参与修改。
+- **测试 MXC** 按照 [Codex 官方 Windows 沙箱说明](https://developers.openai.com/codex/windows/) 运行本地回显命令，并应用管理策略和工作区权限。需要 Codex CLI 0.162.0 或更高版本。只有返回 `MXC_OK` 且退出码为 0 才算通过。单独测试不会改变选择。设备不支持、策略受限、超时或 CLI 不可用时保留原配置。
+- 手动选择 **MXC** 时也会先验证。**Elevated** 属于旧版方案，可能需要管理员批准初始化。**Unelevated** 的网络隔离较弱，且不支持禁止读取指定路径。切换需要确认，原文件会备份到账号目录中的 `config.toml.sandbox.bak`。请妥善保管配置副本。
+- 如果主窗口提示 **旧终端需重开**，点击可查看涉及的账号。等任务结束后退出对应的 Codex 终端，再用 **继续原会话** 打开。程序每 30 秒检查本次启动的终端和仍被占用的会话锁，不会强制结束进程。首次检查以配置文件修改时间估算，其他配置更新也可能触发提醒。无法取得进程时间或没有会话锁的外部终端可能无法识别。
 
 ### 系统代理与网络诊断
 
@@ -72,7 +79,7 @@
 
 ## 从源码运行
 
-需要 Windows、带 Tkinter 和 SQLite 的 Python 3.10 或更高版本。图片缩略图需要 Pillow。Python 3.11 及以上使用标准库读取 TOML。使用 Python 3.10 时请额外运行 `python -m pip install tomli`，以支持代理设置和自动识别 `sqlite_home`。
+需要 Windows、带 Tkinter 和 SQLite 的 Python 3.10 或更高版本。图片缩略图需要 Pillow。Python 3.11 及以上使用标准库读取 TOML。使用 Python 3.10 时请额外运行 `python -m pip install tomli`，以支持代理及沙箱设置和自动识别 `sqlite_home`。
 
 在项目根目录打开 PowerShell，运行下面的命令。
 
@@ -100,6 +107,7 @@ python -I -B .
 | `__main__.py` | 启动窗口或终端子进程 |
 | `codex_history/profiles.py` | 管理独立目录、本地登记和交接关联 |
 | `codex_history/proxy.py`、`network.py` | 独立账号系统代理配置、Windows 代理检测与 CLI 网络诊断 |
+| `config_edit.py`、`sandbox.py`、`sandbox_watch.py` | 校验并修改独立账号配置、检测 MXC、提示旧终端 |
 | `codex_history/accounts.py`、`usage.py` | CLI 登录、身份检查与新会话交接 |
 | `codex_history/storage.py` | 只读汇总数据库和旧版会话、搜索正文 |
 | `codex_history/ui.py`、`dialogs.py` | Tkinter 主窗口、筛选、登录和交接确认 |
@@ -131,4 +139,4 @@ python -B scripts/build_msi.py
 .\scripts\verify_msi.ps1
 ```
 
-生成文件在 `dist/v<版本号>/`，构建和验证中间文件在 `build/`。验证脚本使用 Windows Installer 的管理解包模式，核对 MSI 中的程序与免安装版是否一致，不向系统注册应用。发布工作流由版本标签触发，标签需与 `codex_history/__init__.py` 中的版本一致，例如 `v2.1.3`。
+生成文件在 `dist/v<版本号>/`，构建和验证中间文件在 `build/`。验证脚本使用 Windows Installer 的管理解包模式，核对 MSI 中的程序与免安装版是否一致，不向系统注册应用。发布工作流由版本标签触发，标签需与 `codex_history/__init__.py` 中的版本一致，例如 `v2.1.4`。

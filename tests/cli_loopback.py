@@ -18,7 +18,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from codex_history import accounts, profiles, runtime, storage, terminal
+from codex_history import accounts, profiles, runtime, sandbox, storage, terminal
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -80,11 +80,23 @@ def command(profile, *args, data=None):
 def exercise(base, service):
     reg = profiles.Registry(base / "registry", base / "empty")
     managed = [reg.create("profile1"), reg.create("profile2")]
+    checks, errors = sandbox.prepare_profiles(managed)
+    assert not errors
+    for profile in managed:
+        if checks[profile.key].ok:
+            assert sandbox.selection(profile)[0] == "mxc"
+            command(profile, "sandbox", "--include-managed-config", "--permission-profile", ":workspace",
+                    "--", "cmd.exe", "/d", "/c", "echo", "MXC_OK")
+        else:
+            assert sandbox.selection(profile)[0] is None
+    print("Verified MXC settings on", sum(c.ok for c in checks.values()), "of", len(managed), "temporary homes.")
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert all(not identity.method for identity in pool.map(accounts.inspect_account, managed))
     with accounts.Server(managed[0]) as cli:
         config = cli.call("config/read", {"includeLayers": False})["config"]
         assert config["features"]["respect_system_proxy"] is True
+        if checks[managed[0].key].ok:
+            assert config["windows"]["sandbox"] == "mxc"
     print("Managed homes reported signed out. App Server loaded the system proxy feature.")
     project = base / "project test"
     project.mkdir()

@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from codex_history import accounts, dialogs, storage, terminal, ui
+from codex_history import accounts, dialogs, sandbox, storage, terminal, ui
 from codex_history.accounts import Identity
 from codex_history.profiles import Registry
 from test_history import settle
@@ -331,10 +331,12 @@ class ProfileTests(unittest.TestCase):
         root, win = self.window()
         manager = dialogs.AccountManager(win)
         inspect.return_value = self.identity
-        manager.add()
-        settle(root, win)
+        with patch.object(sandbox, "probe_mxc", return_value=sandbox.Check(True, "ok")):
+            manager.add()
+            settle(root, win)
         new = self.reg.current
         self.assertEqual(new.name, "New account")
+        self.assertEqual(sandbox.selection(new)[0], "mxc")
         self.assertEqual(win.active.get(), "New account")
         self.assertIn("已登录", win.status_for(new))
         change.assert_called_once_with(new, True)

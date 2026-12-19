@@ -15,6 +15,10 @@ _overrides = (
     "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_JSON",
     "CODEX_SQLITE_HOME", "OPENAI_BASE_URL", "CODEX_HOME",
 )
+_bundle_vars = (
+    "_PYI_ARCHIVE_FILE", "_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC", "_MEIPASS2",
+)
 
 
 def find_cli():
@@ -57,6 +61,10 @@ def codex_args(ident, folder):
 def child_env(home=None):
     """Use the account's own config.toml for proxy policy without changing system settings."""
     env = os.environ.copy()
+    # A long-lived CLI can reopen the same EXE after its original bundle has been removed.
+    # Drop the bootloader's private state so that launch extracts its own runtime.
+    for key in _bundle_vars:
+        env.pop(key, None)
     # The bundled Tcl/Tk scripts match only the bundled interpreter. A terminal
     # can also outlive the temporary PyInstaller directory it inherited.
     bundle = getattr(sys, "_MEIPASS", None)
@@ -129,7 +137,7 @@ def resume_command(ident, folder, home):
     """PowerShell invocation scoped to this home, even when pasted in another session."""
     if not UID.fullmatch(ident) or not Path(home).is_absolute() or not Path(folder).is_absolute():
         raise ValueError("路径或会话编号无效。")
-    names = ",".join(_quote(k) for k in _overrides)
+    names = ",".join(_quote(k) for k in (*_overrides, *_bundle_vars))
     return (
         "& { $old=@{}; foreach ($n in @(" + names + ")) { "
         "$old[$n]=[Environment]::GetEnvironmentVariable($n) }; try { "

@@ -229,7 +229,7 @@ class AccountManager:
         if not p or self.busy:
             return
         tips = {
-            "default": "默认目录可用于继续原会话。请在原 CLI 中管理它的登录。",
+            "default": "退出前会再次确认。重新登录请在该目录对应的终端运行 codex login。",
             "managed": "退出登录或移除账号会保留记录。代理与沙箱设置在下次启动 Codex 时生效。",
             "archive": "恢复的只读副本。可导出文字或在新会话接手项目。",
             "history": "仅汇总本地历史。选中会话后可用其他已登录账号接手项目。",
@@ -254,7 +254,7 @@ class AccountManager:
         self.usage.insert("1.0", desc if p.runnable else "只读来源不检查登录状态。")
         self.usage.config(state="disabled")
         enabled = {"切换使用": p.runnable, "检查登录": p.runnable,
-                   "登录": p.managed, "退出登录": p.managed,
+                   "登录": p.managed, "退出登录": p.runnable and not self.registry.read_only,
                    "改名": p != self.registry.default, "移除": p != self.registry.default,
                    "使用系统代理": can_edit, "新账号默认开启": not self.registry.read_only,
                    "应用到全部账号": can_edit, "测试网络连接": p.runnable and not self.registry.read_only,
@@ -425,13 +425,31 @@ class AccountManager:
 
     def logout(self):
         p = self.selected
-        if p and not self.busy and messagebox.askokcancel(
+        if not p or self.busy or not p.runnable or self.registry.read_only:
+            return
+        if not messagebox.askokcancel(
             "退出登录", f"将退出「{p.name}」的登录。使用此目录的终端可能中断，历史记录会保留。",
             parent=self.win, default="cancel"
         ):
+            return
+        if p == self.registry.default:
+            try:
+                home = p.home.resolve(strict=True)
+            except (OSError, RuntimeError):
+                messagebox.showerror("无法退出", "无法确认默认 CLI 目录，请检查路径。", parent=self.win)
+                return
+            if messagebox.askokcancel(
+                "再次确认退出默认 CLI",
+                f"将对以下目录运行 codex logout：\n{home}\n\n"
+                "共用此登录的终端、编辑器和阅读器可能需要重新登录。"
+                "其他独立目录的登录会保留。确认退出默认 CLI？",
+                parent=self.win, icon="warning", default="cancel",
+            ):
+                self.run(p, False, confirmed_default=home)
+        else:
             self.run(p, False)
 
-    def run(self, p, login, *, restored=False):
+    def run(self, p, login, *, restored=False, confirmed_default=None):
         self.cancel.clear()
         self.app.invalidate(p.key)
         if login:
@@ -452,7 +470,10 @@ class AccountManager:
                 if self.cancel.is_set():
                     raise ValueError("已取消登录。")
                 with cancellable_login(self.cancel):
-                    change_login(p, login)
+                    if confirmed_default is not None:
+                        change_login(p, login, confirmed_default=confirmed_default)
+                    else:
+                        change_login(p, login)
             return inspect_account(p)
 
         def done(identity, error):

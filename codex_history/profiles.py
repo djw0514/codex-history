@@ -80,7 +80,7 @@ def clean_prefs(data):
 
 
 class Registry:
-    """Keep the default CLI home available without owning its login or changing its config."""
+    """Keep the default CLI home separate from the managed account directories."""
 
     def __init__(self, root=None, default=None, *, fallback=False, recover=False):
         if root is None:

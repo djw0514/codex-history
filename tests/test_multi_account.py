@@ -185,6 +185,8 @@ class ProfileTests(unittest.TestCase):
         script = terminal.resume_command(self.ident, self.project, self.b.home)
         self.assertIn("B''s $test", script)
         self.assertIn("finally", script)
+        self.assertIn("_PYI_APPLICATION_HOME_DIR", script)
+        self.assertIn("_PYI_ARCHIVE_FILE", script)
         self.assertIn(str(self.b.home), script)
         with self.assertRaises(ValueError):
             terminal.resume_command("bad;run", self.project, self.b.home)
@@ -204,6 +206,25 @@ class ProfileTests(unittest.TestCase):
         spawn.return_value.wait.return_value = 1
         with self.assertRaises(ValueError):
             accounts.change_login(self.b, True)
+
+    @patch("codex_history.accounts.find_cli", return_value=["cli.exe"])
+    @patch("codex_history.accounts.spawn_cli")
+    def test_default_logout_requires_confirmed_home(self, spawn, _):
+        spawn.return_value.wait.return_value = 0
+        profile = self.reg.default
+        home = profile.home.resolve()
+        for login, confirmed in ((True, home), (False, None), (False, self.b.home)):
+            with self.assertRaises(ValueError):
+                accounts.change_login(profile, login, confirmed_default=confirmed)
+        with patch.dict(os.environ, CODEX_HOME=str(self.b.home)):
+            with self.assertRaises(ValueError):
+                accounts.change_login(profile, False, confirmed_default=home)
+        spawn.assert_not_called()
+        accounts.change_login(profile, False, confirmed_default=home)
+        args, opts = spawn.call_args
+        self.assertEqual(args[0], ["cli.exe", "logout"])
+        self.assertEqual(opts["env"]["CODEX_HOME"], str(self.default))
+        self.assertNotIn("OPENAI_API_KEY", opts["env"])
 
     def test_identity_and_mismatch(self):
         account = Identity.parse({"userId": "B", "account": {"type": "chatgpt",
@@ -316,10 +337,34 @@ class ProfileTests(unittest.TestCase):
         manager = dialogs.AccountManager(win)
         root.update()
         self.assertEqual(manager.actions["登录"]["state"], "disabled")
+        self.assertEqual(manager.actions["退出登录"]["state"], "normal")
         manager.refresh(self.b.key)
         self.assertEqual(manager.actions["登录"]["state"], "normal")
         manager.refresh(extra.key)
         self.assertEqual(manager.actions["切换使用"]["state"], "disabled")
+        self.assertEqual(manager.actions["退出登录"]["state"], "disabled")
+        manager.close()
+
+    @patch("codex_history.dialogs.inspect_account", return_value=Identity(""))
+    @patch("codex_history.dialogs.change_login")
+    @patch("tkinter.messagebox.askokcancel")
+    def test_default_logout_requires_both_confirmations(self, ask, change, inspect):
+        self.both()
+        root, win = self.window()
+        manager = dialogs.AccountManager(win)
+        manager.refresh("default")
+        for answers in ([False], [True, False], [True, True]):
+            ask.reset_mock()
+            ask.side_effect = answers
+            change.assert_not_called()
+            manager.logout()
+            settle(root, win)
+            self.assertEqual(ask.call_count, len(answers))
+            self.assertTrue(all(c.kwargs["default"] == "cancel" for c in ask.call_args_list))
+        self.assertIn(str(self.default.resolve()), ask.call_args.args[1])
+        change.assert_called_once_with(self.reg.default, False, confirmed_default=self.default.resolve())
+        inspect.assert_called_once_with(self.reg.default)
+        self.assertEqual(len(win.data), 2)
         manager.close()
 
     @patch("codex_history.dialogs.inspect_account")

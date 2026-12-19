@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from unittest.mock import patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,14 +139,18 @@ def exercise(base, service):
                 raise AssertionError("Missing local response")
         assert service.approved.is_set() and not service.rejected.is_set()
         print("Approved text received over loopback. Omitted text absent. Local response stored.")
-        command(a, "logout")
+        # Exercise the application's confirmed logout against a disposable default CLI home.
+        with patch.dict(os.environ, CODEX_HOME=str(a.home)):
+            default = profiles.Registry(base / "logout-registry").default
+            assert default.home == a.home
+            accounts.change_login(default, False, confirmed_default=a.home.resolve(strict=True))
         active.remove(a)
         assert not accounts.inspect_account(a).method and accounts.inspect_account(b).method == "apiKey"
     finally:
         for profile in active:
             command(profile, "logout")
     assert not accounts.inspect_account(b).method
-    print("Independent synthetic logout passed. Real ChatGPT login and quotas remain untested.")
+    print("Confirmed default CLI logout left the second synthetic login intact.")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ from threading import Thread
 import time
 
 from . import __version__
-from .storage import UID, database_dir
+from .storage import UID, codex_home, database_dir
 from .usage import NA, Quota
 from .continuity import validate_text
 from .terminal import child_env, direct_cli, find_cli, spawn_cli
@@ -113,10 +113,13 @@ def cancellable_login(event):
         _cancel.reset(token)
 
 
-def change_login(profile, login, cancel=None, timeout=300):
+def change_login(profile, login, cancel=None, timeout=300, *, confirmed_default=None):
     """Interactive OAuth belongs to the CLI. A distinct new console shows its browser URL."""
     if not profile.managed:
-        raise ValueError("此处只允许更改本软件新增账号的登录状态。")
+        if profile.kind != "default" or profile.key != "default" or login is not False:
+            raise ValueError("仅可在独立账号中登录。只读来源不能更改登录状态。")
+        if confirmed_default != profile.home.resolve() or profile.home != codex_home():
+            raise ValueError("默认 CLI 目录未确认或已变化，请重新核对后再退出。")
     _validate(profile)
     cancel = cancel or _cancel.get()
     action = "login" if login else "logout"

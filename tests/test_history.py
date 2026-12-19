@@ -185,6 +185,21 @@ class LocalHistoryTests(unittest.TestCase):
             self.assertEqual(kwargs["creationflags"], terminal.subprocess.CREATE_NEW_CONSOLE)
             dll.kernel32.SetDllDirectoryW.assert_called_with("bundle")
 
+    def test_child_does_not_reuse_previous_exe_runtime_after_upgrade(self):
+        stale = {
+            "_PYI_ARCHIVE_FILE": str(self.home / "CodexHistory.exe"),
+            "_PYI_APPLICATION_HOME_DIR": str(self.home / "_MEI123"),
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_PYI_SPLASH_IPC": "1234",
+            "_MEIPASS2": str(self.home / "_MEI123"),
+        }
+        with patch.dict(os.environ, stale):
+            for home in (None, self.home):
+                child = terminal.child_env(home)
+                self.assertTrue(stale.keys().isdisjoint(child))
+            for key, value in stale.items():
+                self.assertEqual(os.environ[key], value)
+
     def test_child_env_only_strips_bundled_tcl_tk_paths(self):
         bundle = self.home / "bundle"
         tcl = str(bundle / "_tcl_data")

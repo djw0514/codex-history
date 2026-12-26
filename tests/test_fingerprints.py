@@ -25,6 +25,26 @@ class FingerprintTests(unittest.TestCase):
         self.assertFalse(self.store.status(self.profile).due())
         self.assertIsNotNone(self.store.claim(self.profile, False))
 
+    def test_other_window_cannot_overlap_long_retry_round(self):
+        started = self.store.claim(self.profile, True)
+        second = fingerprints.Store(self.temp)
+        with patch.object(fingerprints.time, "time", return_value=started + 1200):
+            self.assertTrue(second.status(self.profile).running)
+            self.assertIsNone(second.claim(self.profile, False))
+        self.store.finish(self.profile, started, "done")
+        self.assertIsNone(second.claim(self.profile, True))
+        self.assertIsNotNone(second.claim(self.profile, False))
+
+    def test_disabled_account_allows_manual_check_only(self):
+        self.store.enable(self.profile, False)
+        self.assertIsNone(self.store.claim(self.profile, True))
+        self.assertIsNotNone(self.store.claim(self.profile, False))
+
+    def test_bad_event_can_be_retried(self):
+        for raw in (b'broken', b'[]'):
+            with self.assertRaises(fingerprints.ProbeError):
+                fingerprints.final_reply(raw)
+
     def test_each_failed_challenge_gets_three_retries(self):
         identity = accounts.Identity("apiKey", model="gpt-test")
         calls = []
@@ -58,6 +78,13 @@ class FingerprintTests(unittest.TestCase):
             result = probe.measure(self.temp, identity)
         self.assertIn("Test model", result)
         self.assertEqual(len(calls), 6)
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(fingerprints, "load_detector", return_value=(SDK, Detector())), \
+                patch.object(probe, "ask", side_effect=fingerprints.ProbeError("failed")) as failed:
+            with self.assertRaises(fingerprints.ProbeError):
+                probe.measure(Path(folder), identity)
+            self.assertEqual(failed.call_count, 4)
 
     def test_warning_events_are_ignored_but_tools_are_rejected(self):
         raw = ('{"type":"item.completed","item":{"type":"error",'

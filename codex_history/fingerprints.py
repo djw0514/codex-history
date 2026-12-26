@@ -17,6 +17,11 @@ import time
 from .accounts import inspect_account
 from .terminal import child_env, direct_cli, find_cli, spawn_cli
 
+RETRIES = 3
+REQUEST_TIMEOUT = 120
+# Cover all attempts plus time to load the bank and verify the account.
+CLAIM_TIMEOUT = 3 * (1 + RETRIES) * REQUEST_TIMEOUT + 360
+
 
 @dataclass(frozen=True)
 class Status:
@@ -29,7 +34,7 @@ class Status:
     @property
     def running(self):
         # A crashed process must not block manual checks forever.
-        return bool(self.started and not self.result and 0 <= time.time() - self.started < 900)
+        return bool(self.started and not self.result and 0 <= time.time() - self.started < CLAIM_TIMEOUT)
 
     @property
     def description(self):
@@ -89,7 +94,7 @@ class Store:
                                     day=CASE WHEN ? THEN ? ELSE day END
                                     WHERE home=? AND (NOT ? OR (enabled AND day<>?))
                                     AND (started=0 OR result<>'' OR started<=? OR started>?)""",
-                                 (now, automatic, automatic, day, key, automatic, day, now - 900, now))
+                                 (now, automatic, automatic, day, key, automatic, day, now - CLAIM_TIMEOUT, now))
             return now if changed.rowcount else None
 
     def finish(self, profile, started, result):
@@ -132,7 +137,12 @@ def final_reply(raw):
     for line in raw.splitlines():
         if not line.strip():
             continue
-        event = json.loads(line)
+        try:
+            event = json.loads(line)
+        except ValueError:
+            raise ProbeError("Codex 返回了无效的 JSON。") from None
+        if not isinstance(event, dict):
+            raise ProbeError("Codex 返回了无效的事件。")
         kind = event.get("type", "")
         if kind == "turn.failed" or (kind == "error" and event.get("severity") != "warning"):
             raise ProbeError("Codex 请求失败，请检查登录和网络。")
@@ -189,7 +199,7 @@ class Probe:
         self.process = process
         try:
             self.check()
-            raw, _ = process.communicate(prompt.encode("utf8"), timeout=120)
+            raw, _ = process.communicate(prompt.encode("utf8"), timeout=REQUEST_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise ProbeError("Codex 响应超时，请检查网络或稍后手动重试。") from None
         finally:
@@ -211,7 +221,7 @@ class Probe:
         outputs = []
         for n, challenge in enumerate(sdk.generate_challenges(3), 1):
             count = challenge["expected_count"]
-            for attempt in range(4):
+            for attempt in range(RETRIES + 1):
                 self.phase = f"正在采样  {n}/3" + (f"（重试 {attempt}/3）" if attempt else "…")
                 sample = folder / f"{n}-{attempt}"
                 sample.mkdir()
@@ -223,8 +233,10 @@ class Probe:
                     break
                 except ProbeError:
                     self.check()
-                    if attempt == 3:
+                    if attempt == RETRIES:
                         raise ProbeError(f"第 {n} 份回答连续失败 4 次，已停止。") from None
+                    if self.cancelled.wait(1):
+                        self.check()
             outputs.append({"text": " ".join(map(str, numbers[:count])), "expected_count": count})
         self.check()
         self.phase = "正在本机评分…"

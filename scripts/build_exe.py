@@ -47,6 +47,9 @@ def build():
     for path in notices:
         if path.is_file():
             options += ["--add-data", f"{path}:licenses"]
+    if (runtime / "conda-meta").is_dir():
+        raise SystemExit("Use python.org CPython for the EXE. Conda DLLs can break SQLite, ctypes and Tk.")
+    staging = build_dir / "portable"
     subprocess.run(
         [
             sys.executable,
@@ -56,6 +59,8 @@ def build():
             "--windowed",
             "--noconfirm",
             "--noupx",
+            "--collect-data",
+            "lmfpd",
             "--name",
             NAME,
             "--version-file",
@@ -67,14 +72,16 @@ def build():
             "--workpath",
             str(build_dir),
             "--distpath",
-            str(DIST),
+            str(staging),
             *options,
             str(ROOT / "__main__.py"),
         ],
         cwd=ROOT,
         check=True,
     )
-    subprocess.run([str(DIST / f"{NAME}.exe"), "--self-test"], check=True, timeout=240)
+    candidate = staging / f"{NAME}.exe"
+    subprocess.run([str(candidate), "--self-test"], check=True, timeout=240)
+    candidate.replace(DIST / candidate.name)
 
 
 if __name__ == "__main__":

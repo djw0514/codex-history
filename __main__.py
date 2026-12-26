@@ -23,7 +23,14 @@ def main():
             if window.data or window.registry.current.managed:
                 raise RuntimeError("Unexpected data in isolated self-test")
             if getattr(sys, "frozen", False):
+                import ctypes
+                import ssl
+                import lmfpd
                 from PIL import Image, ImageTk
+                if not ctypes.sizeof(ctypes.c_void_p) or not ssl.OPENSSL_VERSION:
+                    raise RuntimeError("Native runtime unavailable")
+                if len(lmfpd.generate_challenges(3)) != 3:
+                    raise RuntimeError("Dubias sampling unavailable")
                 thumbnail = ImageTk.PhotoImage(Image.new("RGB", (2, 2)), master=root)
                 if thumbnail.width() != 2:
                     raise RuntimeError("Image preview unavailable")

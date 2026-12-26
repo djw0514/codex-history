@@ -9,6 +9,21 @@ from test_v21 import Isolated
 
 
 class DesktopTests(Isolated):
+    def test_manual_fingerprint_works_with_daily_off(self):
+        self.fixtures()
+        root, app = self.window()
+        app.manage()
+        root.update()
+        manager = app.manager
+        profile = manager.selected
+        self.assertTrue(manager.daily.get())
+        manager.daily_btn.invoke()
+        self.assertFalse(app.fingerprint_store.status(profile).enabled)
+        with patch.object(app, "start_fingerprint") as start:
+            manager.fingerprint_btn.invoke()
+            start.assert_called_once_with(profile)
+        manager.close()
+
     def test_keyboard_and_group_navigation(self):
         self.fixtures()
         root, app = self.window()

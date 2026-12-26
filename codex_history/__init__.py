@@ -1,3 +1,3 @@
 """Codex History for Windows."""
 
-__version__ = "2.1.5"
+__version__ = "2.3.0"

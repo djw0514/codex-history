@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from enum import Enum
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,34 @@ from threading import Thread
 import time
 
 from . import __version__
+from .config_edit import allow_api_login
 from .storage import UID, codex_home, database_dir
 from .usage import NA, Quota
 from .continuity import validate_text
 from .terminal import child_env, direct_cli, find_cli, spawn_cli
+
+
+class LoginMethod(Enum):
+    BROWSER = ""
+    API_KEY = "--with-api-key"
+    DEVICE = "--device-auth"
+    TOKEN = "--with-access-token"
+
+    @property
+    def needs_secret(self):
+        return self in (self.API_KEY, self.TOKEN)
+
+    @property
+    def account_type(self):
+        return "apiKey" if self == self.API_KEY else "chatgpt"
+
+    def validate(self, secret):
+        if self.needs_secret:
+            if not secret or not secret.isascii() or not secret.isprintable() or " " in secret:
+                raise ValueError("请输入完整的密钥或访问令牌，不能包含空格、换行或控制字符。")
+        elif secret:
+            raise ValueError("所选登录方式不需要密钥。")
+
 
 class LoginExpired(ValueError):
     """Only an explicit authentication rejection establishes login failure."""
@@ -70,7 +95,7 @@ class Identity:
         if not self.method:
             return "未登录"
         if self.method != "chatgpt":
-            return "API Key" if self.method == "apiKey" else "其他登录方式"
+            return "已配置 API Key" if self.method == "apiKey" else "其他登录方式"
         local, _, domain = self.email.partition("@")
         masked = (local[:2] if len(local) > 2 else local[:1]) + "***@" + domain if domain else ""
         return " · ".join(("已登录", masked or "邮箱" + NA, self.plan or "套餐" + NA, self.workspace or "工作区" + NA))
@@ -78,8 +103,8 @@ class Identity:
     def require_login(self, profile):
         if not self.method:
             raise ValueError(f"{profile.name} 未登录，请先登录后重试。")
-        if profile.managed and self.method != "chatgpt":
-            raise ValueError(f"{profile.name} 未使用 ChatGPT 登录，请在账号管理中重新登录。")
+        if profile.managed and self.method not in ("chatgpt", "apiKey"):
+            raise ValueError(f"{profile.name} 的登录类型暂不支持，请在账号管理中重新登录。")
 
     def check_owner(self, record):
         account, user = record["owner"]
@@ -113,21 +138,47 @@ def cancellable_login(event):
         _cancel.reset(token)
 
 
-def change_login(profile, login, cancel=None, timeout=300, *, confirmed_default=None):
-    """Interactive OAuth belongs to the CLI. A distinct new console shows its browser URL."""
+def change_login(profile, login, cancel=None, timeout=300, *, confirmed_default=None,
+                 method=LoginMethod.BROWSER, secret=""):
+    """Show interactive flows in a console. Only the CLI's stdin receives a secret."""
     if not profile.managed:
         if profile.kind != "default" or profile.key != "default" or login is not False:
             raise ValueError("仅可在独立账号中登录。只读来源不能更改登录状态。")
         if confirmed_default != profile.home.resolve() or profile.home != codex_home():
             raise ValueError("默认 CLI 目录未确认或已变化，请重新核对后再退出。")
     _validate(profile)
+    if not isinstance(method, LoginMethod) or (not login and method != LoginMethod.BROWSER):
+        raise ValueError("登录方式无效。")
+    method.validate(secret)
     cancel = cancel or _cancel.get()
     action = "login" if login else "logout"
-    flags = subprocess.CREATE_NEW_CONSOLE if login else subprocess.CREATE_NO_WINDOW
+    interactive = login and not method.needs_secret
+    flags = subprocess.CREATE_NEW_CONSOLE if interactive else subprocess.CREATE_NO_WINDOW
     cli = direct_cli(find_cli())
-    process = spawn_cli([*cli, action], env=child_env(profile.home), cwd=Path.home(),
-                        creationflags=flags)
+    args = [*cli, action]
+    if method.value:
+        args.append(method.value)
+    streams = {}
+    if method.needs_secret:
+        if cancel is not None and cancel.is_set():
+            raise ValueError("已取消登录。")
+        if timeout <= 0:
+            raise ValueError("登录超时。")
+        streams = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if method == LoginMethod.API_KEY:
+            allow_api_login(profile)
+    process = spawn_cli(args, env=child_env(profile.home), cwd=Path.home(),
+                        creationflags=flags, **streams)
     end = time.monotonic() + (timeout if login else 30)
+    if method.needs_secret:
+        try:
+            with process.stdin:
+                process.stdin.write((secret + "\n").encode("ascii"))
+        except OSError:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+            raise ValueError("未能将凭据交给 Codex，请检查 CLI 版本。") from None
     while True:
         cancelled = cancel is not None and cancel.is_set()
         if cancelled or time.monotonic() >= end:
@@ -141,6 +192,10 @@ def change_login(profile, login, cancel=None, timeout=300, *, confirmed_default=
         except subprocess.TimeoutExpired:
             continue
     if result != 0:
+        if method.needs_secret:
+            raise ValueError("凭据登录失败，请检查输入、CLI 版本和工作区的登录限制。")
+        if method == LoginMethod.DEVICE:
+            raise ValueError("设备码登录未完成，请检查 ChatGPT 安全设置或工作区是否允许设备码登录。")
         raise ValueError("登录已取消或未完成，请重试。" if login else "退出登录失败，请检查 CLI。")
 
 
@@ -252,10 +307,13 @@ class Server:
     def identity(self, folder=None):
         read = lambda: Identity.parse(self.call("account/read", {"refreshToken": False}))
         identity = read()
-        if identity.method != "chatgpt":
+        if identity.method == "chatgpt":
+            limits = self.optional("account/rateLimits/read", {"excludeResetCreditDetails": True})
+            usage = self.optional("account/usage/read", {})
+        elif identity.method == "apiKey" and folder:
+            limits, usage = {}, {}
+        else:
             return identity
-        limits = self.optional("account/rateLimits/read", {"excludeResetCreditDetails": True})
-        usage = self.optional("account/usage/read", {})
         config = {}
         if folder:
             config = self.optional("config/read", {"includeLayers": False,

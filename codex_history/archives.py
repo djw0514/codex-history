@@ -176,8 +176,8 @@ def restore(registry, file, settings=True):
             source = old or "default"
             if source not in groups:
                 new = uuid4().hex
-                home = registry.root / "archives" / new
-                home.mkdir(parents=True)
+                home = registry.data_folder("archives") / new
+                home.mkdir(parents=True, mode=0o700 if registry.data_root != registry.root else 0o777)
                 name = str(manifest.get("sources", {}).get(source, "历史"))
                 label = "备份 " + "".join(c for c in name if c.isprintable())[:17] + " · " + new[:6]
                 profile = Profile(new, label, home, "archive")

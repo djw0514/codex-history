@@ -61,7 +61,7 @@ class ProfileTests(unittest.TestCase):
     def test_manage_and_reload(self):
         self.assertFalse((self.default / "config.toml").exists())
         self.assertFalse((self.b.home / "auth.json").exists())
-        self.assertIn('forced_login_method = "chatgpt"', (self.b.home / "config.toml").read_text())
+        self.assertNotIn("forced_login_method", (self.b.home / "config.toml").read_text())
         self.reg.select(self.b.key)
         self.reg.rename(self.b.key, "新名称")
         self.reg.link(self.b.row_key(self.other_id), self.ident)
@@ -237,7 +237,8 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.identity.check_owner({"owner": ("different", "B")})
         self.assertTrue(self.identity.check_owner({"owner": ("org", "B")}))
-        for mode in ("", "apiKey"):
+        Identity("apiKey").require_login(self.b)
+        for mode in ("", "unknown"):
             with self.assertRaises(ValueError):
                 Identity(mode).require_login(self.b)
 
@@ -369,7 +370,7 @@ class ProfileTests(unittest.TestCase):
 
     @patch("codex_history.dialogs.inspect_account")
     @patch("codex_history.dialogs.change_login")
-    @patch("tkinter.simpledialog.askstring", return_value="New account")
+    @patch("codex_history.dialogs.login_dialog", return_value=("New account", accounts.LoginMethod.BROWSER, ""))
     @patch("tkinter.messagebox.askokcancel", return_value=True)
     def test_add_switch_logout_and_keep_history(self, _, ask, change, inspect):
         self.both()
@@ -384,7 +385,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(sandbox.selection(new)[0], "mxc")
         self.assertEqual(win.active.get(), "New account")
         self.assertIn("已登录", win.status_for(new))
-        change.assert_called_once_with(new, True)
+        change.assert_called_once_with(new, True, method=accounts.LoginMethod.BROWSER, secret="")
         inspect.return_value = Identity("")
         manager.logout()
         settle(root, win)

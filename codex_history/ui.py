@@ -14,6 +14,7 @@ from .accounts import handoff, inspect_account, StagingError
 from . import __version__, panels
 from .runtime import Terminals, decorate, filter_date, is_locked, lock_path, project_key
 from .monitor import Monitor
+from .locations import check_transfers
 from .theme import markdown, LINE, MUTED, SOFT, style_color
 from .widgets import Action, NavItem, ICONS, logo, divider, hint, icon_button, Scrollbar, folder_icon
 from .session_list import SessionList
@@ -37,6 +38,7 @@ class Browser(Monitor):
         self.warnings, self.warning, self.cache = [], '', None
         self.root = root
         self.registry = registry or Registry()
+        self.init_fingerprints()
         self.identities, self.checked, self.alerts, self.epochs = {}, {}, {}, {}
         self.manager = None
         self.clock_timer = None
@@ -387,6 +389,8 @@ class Browser(Monitor):
 
     def _cleanup(self, event):
         if event.widget == self.root:
+            for probe in self.probes.values():
+                probe.stop()
             for timer in (self._timer, self.pending, self.clock_timer, self.render_timer):
                 if timer:
                     self.root.after_cancel(timer)
@@ -503,6 +507,7 @@ class Browser(Monitor):
             self.update_profiles()
             if action:
                 identity.require_login(profile)
+                check_transfers(profile.home)
                 if previous and previous.method and previous != identity:
                     raise ValueError("账号身份或工作区发生变化，请重新核对后再操作。")
                 if identity.quota.warning and not messagebox.askokcancel(

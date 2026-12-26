@@ -5,7 +5,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from .storage import database_dir, distinct_sources, project_key, UID
+from .storage import database_dir, distinct_sources, project_key, rollout_folders, UID
 
 
 def is_locked(path):
@@ -50,8 +50,8 @@ def scan(profiles):
             for prefix in ("state_", "thread_history_"):
                 files.extend(p for p in directory.glob(prefix + "*.sqlite*")
                              if p.name.endswith((".sqlite", ".sqlite-wal")))
-            for d in ("sessions", "archived_sessions"):
-                files.extend((home / d).rglob("rollout-*.jsonl"))
+            for folder, _ in rollout_folders(profile):
+                files.extend(folder.rglob("rollout-*.jsonl"))
             for p in files:
                 try:
                     s = p.stat()

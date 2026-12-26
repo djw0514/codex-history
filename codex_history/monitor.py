@@ -1,10 +1,12 @@
 """Non-blocking polling for the desktop app. All UI state is applied on Tk's thread."""
 
-from datetime import datetime
+from datetime import date, datetime
+import sqlite3
 import time
 from tkinter import messagebox
 
 from .accounts import inspect_account, LoginExpired
+from .fingerprints import Probe, Store
 from .runtime import scan
 from .sandbox import prepare_profiles
 from .sandbox_watch import inspect_terminals
@@ -13,6 +15,63 @@ from .theme import apply_theme, markdown_style
 
 
 class Monitor:
+    def init_fingerprints(self):
+        self.fingerprint_store = Store(self.registry.root)
+        self.probes = {}
+        self.probe_notes = {}
+        self.probe_due = {}
+        self.probe_day = date.today()
+        self.probe_start = time.monotonic() + 20
+
+    def refresh_fingerprint(self, key):
+        manager = self.manager
+        if manager and not manager.busy and manager.selected and manager.selected.key == key:
+            manager.show_fingerprint(manager.selected)
+
+    def start_fingerprint(self, profile, *, automatic=False):
+        key = profile.key
+        if (self.registry.read_only or not profile.runnable or key in self.probes
+                or profile not in self.registry.sources or (self.manager and self.manager.busy)):
+            return
+        probe = self.probes[key] = Probe(profile, automatic)
+        self.probe_notes.pop(key, None)
+        self.refresh_fingerprint(key)
+
+        def done(note, error):
+            self.probes.pop(key, None)
+            if error:
+                note = "检测未完成，请检查本机记录或账号目录。"
+            if note:
+                self.probe_notes[key] = note
+            self.refresh_fingerprint(key)
+
+        self.background(lambda: probe.run(self.fingerprint_store), done)
+
+    def poll_fingerprints(self, now):
+        if not self.live or self.registry.read_only:
+            return
+        if self.probes:
+            for key in self.probes:
+                self.refresh_fingerprint(key)
+            return
+        if now < self.probe_start or self.busy or self.batch_checks or (self.manager and self.manager.busy):
+            return
+        if date.today() != self.probe_day:
+            self.probe_day = date.today()
+            self.probe_due.clear()
+        # Recheck signed-out and unavailable profiles later, independently of the quota timer.
+        for profile in self.registry.sources:
+            key = profile.key
+            if not profile.runnable or now < self.probe_due.get(key, 0):
+                continue
+            self.probe_due[key] = now + 300
+            try:
+                if self.fingerprint_store.status(profile).due():
+                    self.start_fingerprint(profile, automatic=True)
+                    break
+            except (OSError, sqlite3.Error):
+                self.probe_notes[key] = "无法读取本机指纹记录，已暂停检测。"
+
     def reconfigure(self):
         self.dark = self.registry.prefs["dark"]
         apply_theme(self.root, self.dark)
@@ -81,6 +140,7 @@ class Monitor:
 
     def tick(self):
         now = time.monotonic()
+        self.poll_fingerprints(now)
         poll = self.registry.prefs["refresh"]
         watch = self.registry.prefs["watch"]
         if now >= self.sandbox_due and not self.busy and not (self.manager and self.manager.busy):
@@ -131,6 +191,8 @@ class Monitor:
         else:
             self.identities[key] = identity
             self.alerts.pop(key, None)
+            if identity.method and previous != identity:
+                self.probe_due.pop(key, None)
             if previous and previous.method and previous != identity and identity.method:
                 self.alerts[key] = "身份或工作区已改变，请核对"
             elif not identity.method:

@@ -4,7 +4,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-from . import __version__, archives
+from . import __version__, archives, locations
 from .details import inspect_items
 from .dialogs import modal, button, BG, SUB, FG, KEY, FONT
 from .theme import apply_theme
@@ -124,6 +124,148 @@ def edit_project(app):
     themed(app, win)
 
 
+def storage_settings(app, parent):
+    registry = app.registry
+    win = modal(parent, "存储位置")
+    win.protocol("WM_DELETE_WINDOW", lambda: None if app.busy else win.destroy())
+    heading(win, "新账号与恢复的备份")
+    heading(win, "新账号的完整 Codex 目录会保存在这里，可能包含凭据。请选择本人专用的本地文件夹。"
+            "已有账号和备份的位置保持不变。", True)
+    path = field(win, "默认保存位置", str(registry.data_root))
+    row = tk.Frame(win, bg=BG)
+    row.pack(fill="x", padx=16, pady=6)
+
+    def choose():
+        value = filedialog.askdirectory(parent=win, mustexist=True, title="选择本机专用数据目录")
+        if value:
+            path.set(value)
+
+    def save():
+        if app.save(lambda: registry.set_data_root(path.get().strip())):
+            path.set(str(registry.data_root))
+            messagebox.showinfo("已保存", "新账号和以后恢复的备份将使用此位置。", parent=win)
+
+    button(row, "使用 D 盘", lambda: path.set(r"D:\CodexHistory")).pack(side="left")
+    button(row, "选择文件夹", choose).pack(side="left", padx=8)
+    button(row, "恢复默认", lambda: path.set(str(registry.root))).pack(side="left")
+    button(row, "保存位置", save, True).pack(side="right")
+
+    heading(win, "迁移已有数据")
+    heading(win, "一次迁移一个目录。请先关闭对应账号的终端和编辑器。登录和数据库保留在原处，"
+            "迁移后通过 Windows 目录联接继续使用原路径。", True)
+    profiles = [p for p in registry.sources if p.runnable]
+    selectors = tk.Frame(win, bg=BG)
+    selectors.pack(fill="x", padx=16, pady=6)
+    accounts = ttk.Combobox(selectors, state="readonly", font=(FONT, 10),
+                            values=[p.name for p in profiles])
+    accounts.current(profiles.index(registry.current))
+    accounts.pack(side="left", fill="x", expand=True)
+    kinds = ttk.Combobox(selectors, state="readonly", font=(FONT, 10),
+                         values=list(locations.FOLDERS.values()), width=17)
+    kinds.current(0)
+    kinds.pack(side="left", padx=(8, 0))
+    detail = tk.Label(win, text="", bg=BG, fg=FG, anchor="w", justify="left",
+                      height=3, wraplength=app.px(550), font=(FONT, 10))
+    detail.pack(fill="x", padx=16, pady=4)
+    actions = tk.Frame(win, bg=BG)
+    actions.pack(fill="x", padx=16, pady=(4, 15))
+    generation = 0
+
+    def selection():
+        return profiles[accounts.current()], list(locations.FOLDERS)[kinds.current()]
+
+    def refresh(*_):
+        nonlocal generation
+        generation += 1
+        current = generation
+        profile, name = selection()
+        move.config(state="disabled")
+        restore.config(state="disabled")
+        detail.config(text="正在统计目录大小…")
+
+        def measured(result, error):
+            if not win.winfo_exists() or current != generation:
+                return
+            if error:
+                detail.config(text=str(error))
+                return
+            folder, size = result
+            relocated = folder != profile.home / name
+            label = "已迁移" if relocated else "原位置"
+            detail.config(text=f"{label}   ·   {size / 2**20:,.1f} MiB\n{folder}")
+            if size or relocated:
+                (restore if relocated else move).config(state="normal")
+
+        app.background(lambda: locations.measure(profile, name), measured)
+
+    def transfer(back=False):
+        if app.busy or registry.read_only:
+            return
+        profile, name = selection()
+        if any(key == profile.key for key, _ in app.terminals.launches()):
+            messagebox.showwarning("终端仍在运行", "请先关闭此账号的终端。", parent=win)
+            return
+        destination = None
+        if not back:
+            suggested = registry.data_root if registry.data_root != registry.root else Path("D:/")
+            directory = filedialog.askdirectory(parent=win, mustexist=True, title="选择迁移目标的上级目录",
+                                                initialdir=str(suggested if suggested.is_dir() else Path.home()))
+            if not directory:
+                return
+            destination = Path(directory)
+            if destination == destination.parent:
+                destination /= "CodexHistory"
+            if any(destination.resolve().is_relative_to(p.home.resolve()) for p in registry.sources):
+                messagebox.showerror("位置无效", "请勿迁移到账号或历史目录中。", parent=win)
+                return
+        target = destination / "history" if destination else profile.home / name
+        reminder = "移回后会在原磁盘保留目录联接，以兼容 CLI 已记录的路径。请勿删除联接。\n" if back else ""
+        if not messagebox.askokcancel(
+                "确认移回" if back else "确认迁移",
+                f"账号　{profile.name} · {locations.FOLDERS[name]}\n{detail['text']}\n\n"
+                f"目标位置　{target}\n\n{reminder}请选择可信的本地磁盘，操作期间请勿启动 Codex。"
+                "复制校验完成后会单独询问是否删除旧副本。", parent=win, default="cancel"):
+            return
+        for control in (accounts, kinds, move, restore, close):
+            control.config(state="disabled")
+        detail.config(text="正在复制和校验文件，请保持窗口打开…")
+
+        def finish(error=None):
+            accounts.config(state="readonly")
+            kinds.config(state="readonly")
+            close.config(state="normal")
+            app.reload()
+            refresh()
+            if error:
+                messagebox.showerror("存储操作未完成", str(error), parent=win)
+
+        def moved(result):
+            if messagebox.askyesno(
+                    "迁移完成，是否释放原磁盘空间？",
+                    f"正在使用　{result.active}\n\n旧副本　{result.previous}\n\n"
+                    "是否再次校验并永久删除旧副本？选“否”保留该副本，磁盘占用不会减少。",
+                    parent=win, icon="warning", default="no"):
+                detail.config(text="正在复核并清理旧副本…")
+                app.task("正在复核旧副本…", result.remove_previous, lambda _: finish(), finish)
+            else:
+                finish()
+
+        app.task("正在迁移数据…", lambda: locations.relocate(profile, name, destination), moved, finish)
+
+    move = button(actions, "迁移到…", transfer, True)
+    move.pack(side="left")
+    restore = button(actions, "移回原处", lambda: transfer(True))
+    restore.pack(side="left", padx=8)
+    close = button(actions, "完成", win.destroy)
+    close.pack(side="right")
+    for picker in (accounts, kinds):
+        picker.bind("<<ComboboxSelected>>", refresh)
+    themed(app, win)
+    refresh()
+    parent.wait_window(win)
+    parent.grab_set()
+
+
 def settings(app):
     win = modal(app.root, f"设置与数据 · Codex History {__version__}")
     prefs = app.registry.prefs
@@ -191,6 +333,8 @@ def settings(app):
 
     button(bar, "备份到 ZIP", do_backup).pack(side="left")
     button(bar, "恢复备份", do_restore).pack(side="left", padx=8)
+    if not app.registry.read_only:
+        button(bar, "存储位置", lambda: storage_settings(app, win)).pack(side="left")
     button(bar, "保存设置", save, True).pack(side="right")
     themed(app, win)
 

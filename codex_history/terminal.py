@@ -3,6 +3,7 @@
 import ctypes
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import threading
@@ -41,10 +42,15 @@ def find_cli():
 def direct_cli(cli):
     """Prefer the npm package's direct child for tasks that may be cancelled or timed out."""
     if len(cli) == 2:
-        vendor = Path(cli[1]).parents[1] / "node_modules/@openai/codex-win32-x64/vendor"
-        native = vendor / "x86_64-pc-windows-msvc/bin/codex.exe"
-        if native.is_file():
-            return [str(native)]
+        package = Path(cli[1]).parents[1]
+        arch, target = ("arm64", "aarch64") if platform.machine().lower() == "arm64" else ("x64", "x86_64")
+        # npm can hoist the optional platform package beside @openai/codex.
+        for scope in (package / "node_modules/@openai", package.parent):
+            vendor = scope / f"codex-win32-{arch}/vendor/{target}-pc-windows-msvc"
+            for folder in ("bin", "codex"):
+                native = vendor / folder / "codex.exe"
+                if native.is_file():
+                    return [str(native)]
     return cli
 
 

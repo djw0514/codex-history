@@ -81,6 +81,29 @@ def _write(path, content, *, profile=None, original=None):
         temp.unlink(missing_ok=True)
 
 
+def allow_api_login(profile):
+    """Retire only the literal header written by older versions of Registry.create."""
+    if not profile.managed:
+        raise ValueError("仅允许修改独立账号的配置。")
+    with _lock:
+        raw, data = read_config(profile)
+        if data.get("forced_login_method") != "chatgpt":
+            return
+        header = b'cli_auth_credentials_store = "auto"'
+        restriction = b'forced_login_method = "chatgpt"'
+        for nl in (b"\r\n", b"\n"):
+            prefix = header + nl + restriction + nl
+            if raw.startswith(prefix):
+                candidate = header + nl + raw[len(prefix):]
+                del data["forced_login_method"]
+                if tomllib.loads(candidate.decode("utf8")) == data:
+                    path = profile.home / "config.toml"
+                    _write(path.with_name("config.toml.login.bak"), raw)
+                    _write(path, candidate, profile=profile, original=raw)
+                    return
+        raise ValueError("该目录的 config.toml 限制为 ChatGPT 登录。请核对 forced_login_method 或添加新账号。")
+
+
 def set_option(profile, table, key, value, *, backup, missing_only=False, expected=_UNCHECKED):
     if not profile.managed:
         raise ValueError("仅允许修改独立账号的配置。")

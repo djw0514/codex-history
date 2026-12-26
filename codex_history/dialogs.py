@@ -2,18 +2,19 @@
 
 from collections import deque
 from pathlib import Path
+import sqlite3
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
-from .accounts import cancellable_login, change_login, inspect_account
+from .accounts import LoginMethod, cancellable_login, change_login, inspect_account
 from .continuity import transcript, summarize, last_rounds, trim, estimate, validate_text, budget
 from .details import inspect_items
 from .network import diagnose, system_proxy
 from .proxy import apply_proxy, proxy_enabled
 from . import sandbox
 from .theme import apply_theme, BG, FG, SUB, KEY, FONT, LINE, SOFT, MUTED, style_color
-from .widgets import Action, Scrollbar, divider
+from .widgets import Action, Scrollbar, divider, hint
 from .storage import preview
 
 
@@ -39,6 +40,99 @@ def modal(root, title):
     win.bind("<Map>", position, add="+")
     win.grab_set()
     return win
+
+
+LOGIN_OPTIONS = {
+    LoginMethod.BROWSER: ("ChatGPT · 浏览器", "在浏览器中登录 ChatGPT，核对账号和工作区后授权。"),
+    LoginMethod.API_KEY: ("OpenAI API Key", "使用 API 账户按量计费。请只输入密钥，不要加 Bearer 前缀。"),
+    LoginMethod.DEVICE: ("ChatGPT · 设备码", "按终端提示打开网址并输入一次性设备码。请勿向他人透露设备码。"),
+    LoginMethod.TOKEN: ("Codex 访问令牌", "仅输入 Codex CLI 支持的访问令牌。请勿粘贴密码或整个登录文件。"),
+}
+
+
+def login_dialog(manager, profile=None):
+    """Collect a credential only for the selected method, never in a saved preference."""
+    win = modal(manager.win, "登录 · " + profile.name if profile else "添加账号")
+    px = manager.app.px
+    body = tk.Frame(win, bg=BG, padx=px(20), pady=px(16))
+    body.pack(fill="both", expand=True)
+    result = None
+
+    def label(text, *, muted=False):
+        item = tk.Label(body, text=text, bg=BG, fg=SUB if muted else FG, font=(FONT, 10),
+                        anchor="w", justify="left", wraplength=px(415))
+        item.pack(fill="x", pady=(0, px(6)))
+        return item
+
+    def entry(**options):
+        return tk.Entry(body, font=(FONT, 10), width=46, relief="flat", highlightthickness=1,
+                        highlightbackground=LINE, highlightcolor=KEY, **options)
+
+    if profile:
+        label(f"将替换「{profile.name}」的登录，原登录可能在授权前失效。请先结束运行中的任务。"
+              "要保留原登录，请改用“添加账号”。", muted=True)
+    else:
+        label("账号名称")
+        name = entry()
+        name.pack(fill="x", ipady=px(6), pady=(0, px(12)))
+    label("登录方式")
+    methods = list(LOGIN_OPTIONS)
+    picker = ttk.Combobox(body, state="readonly", font=(FONT, 10),
+                          values=[choice[0] for choice in LOGIN_OPTIONS.values()])
+    picker.pack(fill="x", pady=(0, px(8)))
+    current = manager.app.identities.get(profile.key) if profile else None
+    picker.current(methods.index(LoginMethod.API_KEY) if current and current.method == "apiKey" else 0)
+    hint = label("", muted=True)
+    secret = entry(show="●", exportselection=False)
+    note = label("凭据仅交给本机 Codex CLI 保存。", muted=True)
+    bar = tk.Frame(body, bg=BG)
+    bar.pack(fill="x", pady=(px(12), 0))
+
+    def choose(*_):
+        method = methods[picker.current()]
+        secret.delete(0, "end")
+        text = LOGIN_OPTIONS[method][1]
+        if profile and method == LoginMethod.API_KEY:
+            text += "旧版本创建的默认登录限制会在备份配置后移除。"
+        hint.config(text=text)
+        if method.needs_secret:
+            secret.pack(fill="x", ipady=px(6), pady=(0, px(6)), before=bar)
+            note.pack(fill="x", before=bar)
+            secret.focus_set()
+        else:
+            secret.pack_forget()
+            note.pack_forget()
+
+    def submit(*_):
+        nonlocal result
+        method = methods[picker.current()]
+        alias = profile.name if profile else name.get().strip()
+        if not alias:
+            messagebox.showwarning("需要名称", "请输入本机账号名称。", parent=win)
+            name.focus_set()
+            return
+        try:
+            method.validate(secret.get())
+        except ValueError as exc:
+            messagebox.showwarning("请检查凭据", str(exc), parent=win)
+            secret.focus_set()
+            return
+        result = alias, method, secret.get()
+        secret.delete(0, "end")
+        win.destroy()
+
+    button(bar, "替换登录" if profile else "添加并登录", submit, True).pack(side="right")
+    button(bar, "取消", win.destroy).pack(side="right", padx=px(8))
+    picker.bind("<<ComboboxSelected>>", choose)
+    secret.bind("<Return>", submit)
+    win.bind("<Escape>", lambda _: win.destroy())
+    choose()
+    if not profile:
+        name.focus_set()
+    apply_theme(win, manager.registry.prefs["dark"])
+    manager.win.wait_window(win)
+    manager.win.grab_set()
+    return result
 
 
 class AccountManager:
@@ -83,6 +177,7 @@ class AccountManager:
         track.pack(side="right", fill="y")
         self.usage.pack(fill="both", expand=True)
         self.actions = {}
+        self.fingerprint_controls()
         self.network_controls()
         self.sandbox_controls()
         bar = tk.Frame(self.win, bg=BG)
@@ -102,6 +197,70 @@ class AccountManager:
         if not self.busy or self.testing:
             self.app.manager = None
             self.win.destroy()
+
+    def fingerprint_controls(self):
+        row = tk.Frame(self.win, bg=BG)
+        row.pack(fill="x", padx=16, pady=(0, 12))
+        self.daily = tk.BooleanVar(master=self.win)
+        self.daily_btn = tk.Checkbutton(row, text="每日自动检测", variable=self.daily, command=self.save_daily,
+                                        bg=BG, fg=FG, font=(FONT, 10))
+        self.daily_btn.pack(side="left", padx=(0, 10))
+        self.fingerprint_btn = button(row, "检测模型指纹", self.test_fingerprint)
+        self.fingerprint_btn.pack(side="right", padx=(8, 0))
+        self.fingerprint_status = hint(tk.Label(row, bg=BG, fg=FG, anchor="w", width=1,
+                                                 font=(FONT, 10)), "")
+        self.fingerprint_status.pack(fill="x")
+        tk.Label(row, bg=BG, fg=SUB, font=(FONT, 9), anchor="w", width=1,
+                 text="Dubias 仅比较模型相似性。每轮 3 个挑战，失败最多重试 3 次，API 可能计费。").pack(fill="x")
+
+    def show_fingerprint(self, p):
+        available = p.runnable and not self.registry.read_only
+        probe = self.app.probes.get(p.key)
+        status = None
+        text = "只读来源不检测模型指纹"
+        if available:
+            try:
+                status = self.app.fingerprint_store.status(p)
+                text = self.app.probe_notes.get(p.key) or status.description
+            except (OSError, sqlite3.Error):
+                text = "本机指纹记录不可用，请检查数据目录。"
+        self.daily.set(bool(status and status.enabled))
+        self.daily_btn.config(state="normal" if status else "disabled")
+        if probe:
+            text = ("自动 · " if probe.automatic else "手动 · ") + probe.phase
+        self.fingerprint_status.config(text=text)
+        self.fingerprint_status.tip = text
+        can_run = status and not status.running
+        self.fingerprint_btn.config(text="取消检测" if probe else "检测模型指纹",
+                                    state="normal" if probe or can_run else "disabled")
+        self.fingerprint_btn.repaint(self.app.dark)
+        # Do not replace or remove this login while the three samples are in flight.
+        idle = not probe and not (status and status.running)
+        for name, allowed in (("登录", p.managed and available), ("退出登录", available),
+                              ("移除", p != self.registry.default and not self.registry.read_only)):
+            self.actions[name].config(state="normal" if idle and allowed else "disabled")
+
+    def save_daily(self):
+        p = self.selected
+        if not p or not p.runnable or self.busy or self.registry.read_only:
+            return
+        try:
+            self.app.fingerprint_store.enable(p, self.daily.get())
+            self.app.probe_due.pop(p.key, None)
+            probe = self.app.probes.get(p.key)
+            if probe and probe.automatic and not self.daily.get():
+                probe.stop()
+        except (OSError, sqlite3.Error):
+            messagebox.showerror("未能保存", "无法保存此账号的每日检测设置。", parent=self.win)
+        self.show_fingerprint(p)
+
+    def test_fingerprint(self):
+        p = self.selected
+        if p and not self.busy:
+            if p.key in self.app.probes:
+                self.app.probes[p.key].stop()
+            else:
+                self.app.start_fingerprint(p)
 
     def network_controls(self):
         row = tk.Frame(self.win, bg=BG)
@@ -230,7 +389,7 @@ class AccountManager:
             return
         tips = {
             "default": "退出前会再次确认。重新登录请在该目录对应的终端运行 codex login。",
-            "managed": "退出登录或移除账号会保留记录。代理与沙箱设置在下次启动 Codex 时生效。",
+            "managed": "点击“登录”可使用浏览器、API Key、设备码或访问令牌。退出登录或移除账号会保留记录。",
             "archive": "恢复的只读副本。可导出文字或在新会话接手项目。",
             "history": "仅汇总本地历史。选中会话后可用其他已登录账号接手项目。",
         }
@@ -249,18 +408,22 @@ class AccountManager:
         self.usage.delete("1.0", "end")
         info = self.app.identities.get(p.key)
         desc = self.app.status_for(p) + "    " + self.app.checked.get(p.key, "")
-        if info:
+        if info and info.method == "apiKey":
+            desc += "\n已检测到本地 API Key，未验证线上权限。API 用量请在 OpenAI 平台查看。"
+        elif info and info.method == "chatgpt":
             desc += "\n" + info.quota.detail
         self.usage.insert("1.0", desc if p.runnable else "只读来源不检查登录状态。")
         self.usage.config(state="disabled")
         enabled = {"切换使用": p.runnable, "检查登录": p.runnable,
-                   "登录": p.managed, "退出登录": p.runnable and not self.registry.read_only,
+                   "登录": p.managed and not self.registry.read_only,
+                   "退出登录": p.runnable and not self.registry.read_only,
                    "改名": p != self.registry.default, "移除": p != self.registry.default,
                    "使用系统代理": can_edit, "新账号默认开启": not self.registry.read_only,
                    "应用到全部账号": can_edit, "测试网络连接": p.runnable and not self.registry.read_only,
                    "测试 MXC": p.managed and not self.registry.read_only}
         for label, control in self.actions.items():
             control.config(state="normal" if enabled[label] else "disabled")
+        self.show_fingerprint(p)
 
     def new_proxy_default(self):
         self.app.save(lambda: self.registry.preferences(proxy_new=self.proxy_new.get()))
@@ -269,6 +432,8 @@ class AccountManager:
     def _begin(self, profile, text):
         self.busy = True
         self.sandbox_picker.config(state="disabled")
+        self.daily_btn.config(state="disabled")
+        self.fingerprint_btn.config(state="disabled")
         for control in self.actions.values():
             control.config(state="disabled")
         self.detail.config(text=profile.name + "　" + text)
@@ -333,14 +498,14 @@ class AccountManager:
         return profile
 
     def add(self):
-        if self.busy:
+        if self.busy or self.registry.read_only:
             return
-        name = simpledialog.askstring("添加 ChatGPT 账号", "给账号取个本机名称，例如「个人」。\n"
-                                     "接下来将在浏览器中使用 Codex 官方登录，请核对账号。", parent=self.win)
-        if name is not None:
+        choice = login_dialog(self)
+        if choice:
+            name, method, secret = choice
             p = self.mutate(lambda: self.registry.create(name))
             if p:
-                self.run(p, True)
+                self.run(p, True, method=method, secret=secret)
 
     def attach(self):
         if self.busy:
@@ -417,11 +582,12 @@ class AccountManager:
 
     def login(self):
         p = self.selected
-        if p and not self.busy and messagebox.askokcancel(
-            "登录 ChatGPT", f"在「{p.name}」中登录会更新此目录的身份。请先结束它的运行中任务。\n"
-            "若要保留当前登录并添加其他账号，请改用“添加账号”。", parent=self.win, default="cancel"
-        ):
-            self.run(p, True)
+        if not p or not p.managed or self.busy or self.registry.read_only:
+            return
+        choice = login_dialog(self, p)
+        if choice:
+            _, method, secret = choice
+            self.run(p, True, method=method, secret=secret)
 
     def logout(self):
         p = self.selected
@@ -449,12 +615,15 @@ class AccountManager:
         else:
             self.run(p, False)
 
-    def run(self, p, login, *, restored=False, confirmed_default=None):
+    def run(self, p, login, *, restored=False, confirmed_default=None,
+            method=LoginMethod.BROWSER, secret=""):
         self.cancel.clear()
         self.app.invalidate(p.key)
         if login:
             self.cancel_btn.pack(side="right")
-        info = {None: "正在核对登录状态…", True: "请在浏览器核对登录账号，5 分钟后超时。",
+        progress = {LoginMethod.BROWSER: "请在浏览器核对登录账号，5 分钟后超时。",
+                    LoginMethod.DEVICE: "请按终端提示完成设备码授权，5 分钟后超时。"}
+        info = {None: "正在核对登录状态…", True: progress.get(method, "正在通过 Codex CLI 登录…"),
                 False: "正在退出登录…"}
         self._begin(p, info[login])
 
@@ -470,7 +639,9 @@ class AccountManager:
                 if self.cancel.is_set():
                     raise ValueError("已取消登录。")
                 with cancellable_login(self.cancel):
-                    if confirmed_default is not None:
+                    if login:
+                        change_login(p, True, method=method, secret=secret)
+                    elif confirmed_default is not None:
                         change_login(p, login, confirmed_default=confirmed_default)
                     else:
                         change_login(p, login)
@@ -486,10 +657,12 @@ class AccountManager:
             duplicates = [other.name for key, other in self.registry.profiles.items()
                           if key != p.key and identity and key in self.app.identities
                           and identity.same_person(self.app.identities[key])]
-            if duplicates and login:
+            if login and identity and identity.method and identity.method != method.account_type:
+                error = ValueError("CLI 返回的登录方式与所选方式不一致，未自动切换。请检查该账号的配置。")
+            elif duplicates and login:
                 messagebox.showwarning("可能重复登录", "同一用户也出现在 " + "、".join(duplicates)
                                        + "。请核对工作区，未自动切换。", parent=self.win)
-            elif login and identity and identity.method == "chatgpt":
+            elif login and identity and identity.method:
                 try:
                     self.registry.select(p.key)
                 except (OSError, ValueError) as exc:
@@ -546,6 +719,8 @@ def review_handoff(app, record, folder, target, identity, selection, initial="")
              fg=KEY, font=(FONT, 10, "bold"), padx=px(10), pady=px(4)).pack(side="left", padx=px(14))
     info = (f"来源会话　{record['title'][:60]}\n目标身份　{identity.label}    ·    模型 {identity.model or '暂不可用'}\n"
             f"项目目录　{folder}")
+    if identity.method == "apiKey":
+        info += "\nAPI Key 无法核对具体用户和工作区，请确认目标账号与计费方式。"
     tk.Label(header, text=info, bg="white", fg=SUB, font=(FONT, 10), justify="left",
              wraplength=px(745)).pack(anchor="w", padx=pad, pady=(0, px(13)))
     divider(win)

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 from unittest.mock import patch
@@ -19,7 +20,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from codex_history import accounts, profiles, runtime, sandbox, storage, terminal
+from codex_history import accounts, locations, profiles, runtime, sandbox, storage, terminal
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -36,7 +37,9 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         self.server.approved.set()
-        text = "Synthetic reply from local fixture"
+        self.reply("Synthetic reply from local fixture")
+
+    def reply(self, text):
         msg = {"type": "message", "id": "msg_mock", "status": "completed", "role": "assistant",
                "content": [{"type": "output_text", "text": text, "annotations": []}]}
         events = [
@@ -69,16 +72,15 @@ base_url = "http://127.0.0.1:{port}/v1"
 wire_api = "responses"
 requires_openai_auth = true
 """, encoding="utf8")
-    # Synthetic API key mode is only permitted on the default-CLI path.
-    return profiles.Profile(name, name, home, "default")
+    return profiles.Profile(name, name, home, "managed")
 
 
-def command(profile, *args, data=None):
-    subprocess.run([*terminal.find_cli(), *args], input=data, capture_output=True, check=True,
+def command(profile, *args):
+    subprocess.run([*terminal.find_cli(), *args], capture_output=True, check=True,
                    timeout=25, env=terminal.child_env(profile.home), cwd=profile.home.parent)
 
 
-def exercise(base, service):
+def exercise(base, service, other):
     reg = profiles.Registry(base / "registry", base / "empty")
     managed = [reg.create("profile1"), reg.create("profile2")]
     checks, errors = sandbox.prepare_profiles(managed)
@@ -101,14 +103,18 @@ def exercise(base, service):
     print("Managed homes reported signed out. App Server loaded the system proxy feature.")
     project = base / "project test"
     project.mkdir()
-    a, b = [simulated_home(base, name, service.server_port) for name in ("A", "B")]
+    a = simulated_home(base, "A", service.server_port)
+    b = simulated_home(other, "B", service.server_port)
     active = []
     try:
         for profile in (a, b):
-            command(profile, "login", "--with-api-key", data=b"local-test-placeholder-" + profile.name.encode() + b"\n")
+            accounts.change_login(profile, True, method=accounts.LoginMethod.API_KEY,
+                                  secret="local-test-placeholder-" + profile.name)
             active.append(profile)
         first, second = accounts.inspect_account(a), accounts.inspect_account(b)
         assert first.method == second.method == "apiKey"
+        assert accounts.inspect_account(b, project).model == "gpt-5"
+        print("Verified isolated API key logins and model selection through the application.")
         blank = accounts.handoff(b, second, project, "")
         with accounts.Server(b) as cli:
             assert cli.call("thread/resume", {"threadId": blank, "excludeTurns": True})["thread"]["id"] == blank
@@ -120,6 +126,9 @@ def exercise(base, service):
         assert len(rows) == 3 and not warnings and original != target
         assert not service.approved.is_set() and not service.rejected.is_set()
         print("Empty handoff, lock acquisition/release and separate local histories passed.")
+        moved = locations.relocate(b, "sessions", base / "transferred")
+        moved.remove_previous()
+        assert (b.home / "sessions").resolve() == moved.active
         with accounts.Server(b) as cli:
             info = cli.call("thread/resume", {"threadId": target, "excludeTurns": True})
             assert info["thread"]["id"] == target
@@ -139,6 +148,16 @@ def exercise(base, service):
                 raise AssertionError("Missing local response")
         assert service.approved.is_set() and not service.rejected.is_set()
         print("Approved text received over loopback. Omitted text absent. Local response stored.")
+        extra = accounts.handoff(b, second, project, "after relocation")
+        restored = locations.relocate(b, "sessions", None)
+        restored.remove_previous()
+        with accounts.Server(b) as cli:
+            for ident in (target, extra):
+                assert cli.call("thread/resume", {"threadId": ident, "excludeTurns": True})["thread"]["id"] == ident
+        # This fixture's temporary home will disappear at exit. Remove only its test junction.
+        assert moved.active.resolve() == b.home / "sessions"
+        moved.active.rmdir()
+        print(f"CLI resumed sessions before and after moving {other.drive} -> {base.drive} and back.")
         # Exercise the application's confirmed logout against a disposable default CLI home.
         with patch.dict(os.environ, CODEX_HOME=str(a.home)):
             default = profiles.Registry(base / "logout-registry").default
@@ -166,4 +185,5 @@ if __name__ == "__main__":
         service.approved, service.rejected = threading.Event(), threading.Event()
         threading.Thread(target=service.serve_forever, daemon=True).start()
         stack.callback(service.shutdown)
-        exercise(base, service)
+        other = stack.enter_context(TemporaryDirectory(prefix="codex-history-transfer-"))
+        exercise(base, service, Path(other))

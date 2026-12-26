@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .proxy import feature_table
 from .storage import codex_home, managed_default, UID
+from .locations import local_folder, writable_location
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ class Profile:
     def check_home(self):
         if not self.home.is_dir():
             raise ValueError(f"{self.name} 的数据目录不可用，请检查路径。")
-        if self.managed and self.home.resolve() != self.home.parent.resolve() / self.key:
+        if self.managed and self.home.resolve() != self.home.parent / self.key:
             raise ValueError("账号目录发生重定向，已取消操作。")
 
     def row_key(self, ident):
@@ -88,6 +89,9 @@ class Registry:
             root = Path(local) / "CodexHistory"
         self.root = Path(root).absolute()
         self.file = self.root / "accounts.json"
+        self.data_root = self.root
+        # Retain locations for removed profiles so they can be recovered after switching drives.
+        self._locations = {}
         self.default = Profile("default", "默认 CLI", default or codex_home(), "default")
         self.profiles = {self.default.key: self.default}
         self._default_alias = None
@@ -110,6 +114,11 @@ class Registry:
                 raise ValueError()
             if not isinstance(cfg["profiles"], list):
                 raise ValueError()
+            self.data_root = local_folder(cfg.get("data_root", str(self.root)))
+            for key, path in cfg.get("locations", {}).items():
+                if not re.fullmatch("[a-f0-9]{32}", key):
+                    raise ValueError()
+                self._locations[key] = local_folder(path)
             for row in cfg["profiles"]:
                 try:
                     key, kind = row["id"], row["kind"]
@@ -141,7 +150,29 @@ class Registry:
             raise ValueError(f"无法解析账号列表，原文件已保留。请检查 {self.file}") from error
 
     def _managed_home(self, key):
-        return self.root / "profiles" / key
+        return self._locations.get(key, self.root) / "profiles" / key
+
+    def set_data_root(self, path):
+        if self.read_only:
+            raise ValueError("账号登记文件只读，无法更改存储位置。")
+        root = writable_location(path)
+        if any(root.is_relative_to(p.home.resolve()) for p in self.sources):
+            raise ValueError("请选择账号和历史目录以外的文件夹。")
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not os.access(root, os.W_OK):
+            raise ValueError("所选目录不可写，请选择其他位置。")
+        self._save(self.profiles, self.active, self.links, data_root=root)
+
+    def data_folder(self, kind):
+        """Never fall back to the system drive when a chosen disk is unavailable."""
+        if self.data_root != self.root:
+            if not self.data_root.is_dir():
+                raise ValueError("存储位置不可用，请连接磁盘或在设置中重新选择。")
+            writable_location(self.data_root)
+        folder = self.data_root / kind
+        if folder.resolve() != folder:
+            raise ValueError("存储位置发生重定向，请检查目录。")
+        return folder
 
     def _name(self, name, except_key=None):
         name = _label(name)
@@ -164,12 +195,14 @@ class Registry:
     def current(self):
         return self.resolve_profile(self.active)
 
-    def _save(self, profiles, active, links, *, notes=None, projects=None, prefs=None):
+    def _save(self, profiles, active, links, *, notes=None, projects=None, prefs=None, data_root=None):
         if self.read_only:
             raise ValueError("登记文件无法读取，当前仅可浏览默认来源。")
         notes = self.notes if notes is None else notes
         projects = self.projects if projects is None else projects
         prefs = self.prefs if prefs is None else prefs
+        data_root = data_root or self.data_root
+        locations = dict(self._locations)
         rows = []
         for profile in profiles.values():
             if profile == self.default:
@@ -177,9 +210,12 @@ class Registry:
             row = dict(id=profile.key, kind=profile.kind, name=profile.name)
             if not profile.managed:
                 row["path"] = str(profile.home)
+            elif profile.home.parent.parent != self.root:
+                locations[profile.key] = profile.home.parent.parent
             rows.append(row)
         rows.extend(self.unavailable)
         data = json.dumps(dict(version=1, profiles=rows, active=active, links=links,
+                               data_root=str(data_root), locations={k: str(v) for k, v in locations.items()},
                                notes=notes, projects=projects, prefs=prefs),
                           ensure_ascii=False, indent=2).encode("utf8")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -199,6 +235,7 @@ class Registry:
         if profiles is not self.profiles:
             self._default_alias = managed_default(profiles.values())
         self.profiles, self.active, self.links = profiles, active, links
+        self.data_root, self._locations = data_root, locations
         self.notes, self.projects, self.prefs = notes, projects, prefs
 
     def annotate(self, key, **fields):
@@ -215,18 +252,25 @@ class Registry:
 
     def discover(self, parent=None):
         """Offer only immediate children. A removed home is never silently signed in again."""
-        directory = Path(parent) if parent else self.root / "profiles"
-        if not directory.is_dir():
-            return []
+        if parent is None:
+            paths = [self._managed_home(k) for k in self._locations if k not in self.profiles]
+            directory = self.root / "profiles"
+            if directory.is_dir():
+                paths.extend(p for p in directory.iterdir() if re.fullmatch("[a-f0-9]{32}", p.name)
+                             and p.name not in self.profiles and p.name not in self._locations)
+        else:
+            directory = Path(parent)
+            if not directory.is_dir():
+                return []
+            paths = directory.iterdir()
         known = {p.home.absolute() for p in self.profiles.values()}
         found = []
-        for path in directory.iterdir():
+        for path in paths:
             try:
-                if path in known or not path.is_dir() or path.resolve() != directory.resolve() / path.name:
+                if path in known or not path.is_dir() or path.resolve() != path.parent.resolve() / path.name:
                     continue
                 if parent is None:
-                    if re.fullmatch("[a-f0-9]{32}", path.name) and path.name not in self.profiles:
-                        found.append(path)
+                    found.append(path)
                 elif (path / "sessions").is_dir() or any(path.glob("state_*.sqlite")):
                     found.append(path)
                 elif (path / ".codex").is_dir() and path / ".codex" not in known:
@@ -252,11 +296,11 @@ class Registry:
             raise ValueError("登记文件只读，暂时无法添加账号。")
         name = self._name(name)
         key = uuid4().hex
-        home = self._managed_home(key)
-        home.mkdir(parents=True)
+        home = self.data_folder("profiles") / key
+        home.mkdir(parents=True, mode=0o700 if self.data_root != self.root else 0o777)
         # All CLI entry points use this home, including the very first login.
         with (home / "config.toml").open("x", encoding="utf8") as config:
-            config.write('cli_auth_credentials_store = "auto"\nforced_login_method = "chatgpt"\n\n')
+            config.write('cli_auth_credentials_store = "auto"\n\n')
             config.write(feature_table(self.prefs["proxy_new"]))
         profile = Profile(key, name, home, "managed")
         self._save({**self.profiles, key: profile}, self.active, self.links)

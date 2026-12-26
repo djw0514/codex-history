@@ -10,6 +10,7 @@ from datetime import datetime
 from collections import defaultdict, OrderedDict
 
 from .privacy import redact
+from .locations import check_transfers, folder_location
 
 try:
     import tomllib
@@ -259,17 +260,25 @@ def _legacy_record(path, ident, archived):
                 search=" ".join((title, cwd, when, ident, kind)).casefold())
 
 
-def _rollouts(home):
-    root = home.resolve()
+def rollout_folders(profile):
+    home = profile.home
     for name in ("sessions", "archived_sessions"):
-        folder = home / name
-        if not folder.is_dir() or not folder.resolve().is_relative_to(root):
+        try:
+            folder = folder_location(home, name)
+        except (OSError, ValueError, RuntimeError):
             continue
+        if folder.is_dir() and (profile.runnable or folder.resolve().is_relative_to(home.resolve())):
+            yield folder, name == "archived_sessions"
+
+
+def _rollouts(profile):
+    for folder, archived in rollout_folders(profile):
+        root = folder.resolve()
         for path in folder.rglob("rollout-*.jsonl"):
             ident = path.stem[-36:]
             try:
                 if UID.fullmatch(ident) and path.resolve().is_relative_to(root) and path.stat().st_size:
-                    yield ident, path, name == "archived_sessions"
+                    yield ident, path, archived
             except FileNotFoundError:  # A running CLI may archive a file during refresh.
                 continue
 
@@ -314,6 +323,11 @@ def catalog(profiles):
                 from .archives import archived_rows
                 records.update(archived_rows(profile))
                 continue
+            if profile.runnable:
+                try:
+                    check_transfers(home)
+                except ValueError as exc:
+                    warnings.append(f"{profile.name}　{exc}")
             dbdir = database_dir(profile)
             physical = dbdir.resolve()
             if physical in seen:
@@ -328,7 +342,7 @@ def catalog(profiles):
                 warnings.append(f"{profile.name} 的索引无法读取，尝试会话文件")
                 items = {}
             missing = 0
-            for ident, path, archived in _rollouts(home):
+            for ident, path, archived in _rollouts(profile):
                 if ident not in items:
                     try:
                         items[ident] = _legacy_record(path, ident, archived)

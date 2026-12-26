@@ -18,6 +18,7 @@ class Profile:
     name: str
     home: Path
     kind: str
+    inherited_home: Path | None = None
 
     @property
     def managed(self):
@@ -134,6 +135,12 @@ class Registry:
                     if not recover:
                         raise
                     self.unavailable.append(row)
+            # An app launched inside a managed terminal inherits that account's
+            # environment. Keep its profile and expose the user's CLI separately.
+            if default is None and managed_default(self.profiles.values(), check_home_only=True):
+                self.default = Profile("default", "默认 CLI", Path.home() / ".codex",
+                                       "default", inherited_home=self.default.home)
+                self.profiles[self.default.key] = self.default
             self._default_alias = managed_default(self.profiles.values())
             if self.profiles.get(cfg["active"], self.default).runnable and cfg["active"] in self.profiles:
                 self.active = cfg["active"]

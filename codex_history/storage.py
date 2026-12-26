@@ -183,8 +183,13 @@ def search_bodies(needle, home=None, indexed=None):
     return found
 
 
+def sqlite_override(profile):
+    if profile.kind == "default" and profile.inherited_home is None:
+        return os.environ.get("CODEX_SQLITE_HOME")
+
+
 def database_dir(profile):
-    override = os.environ.get("CODEX_SQLITE_HOME") if profile.kind == "default" else None
+    override = sqlite_override(profile)
     config = profile.home / "config.toml"
     if not override and tomllib and config.is_file():
         with config.open("rb") as stream:
@@ -283,10 +288,10 @@ def _rollouts(profile):
                 continue
 
 
-def managed_default(profiles):
-    """Resolve an inherited CLI home without equating unrelated homes sharing SQLite."""
+def managed_default(profiles, *, check_home_only=False):
+    """Compare homes before applying an optional SQLite override."""
     default = next((p for p in profiles if p.key == "default"), None)
-    if default is None or os.environ.get("CODEX_SQLITE_HOME"):
+    if default is None or (not check_home_only and sqlite_override(default)):
         return None
     try:
         home = default.home.resolve()

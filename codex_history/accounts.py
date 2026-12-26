@@ -5,7 +5,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum
 import json
-import os
 from pathlib import Path
 from queue import Queue, Empty
 import subprocess
@@ -14,7 +13,7 @@ import time
 
 from . import __version__
 from .config_edit import allow_api_login
-from .storage import UID, codex_home, database_dir
+from .storage import UID, codex_home, database_dir, sqlite_override
 from .usage import NA, Quota
 from .continuity import validate_text
 from .terminal import child_env, direct_cli, find_cli, spawn_cli
@@ -119,7 +118,7 @@ def _validate(profile):
     if not profile.runnable:
         raise ValueError("只读历史来源不能用于登录或启动终端。")
     profile.check_home()
-    if profile.kind == "default" and os.environ.get("CODEX_SQLITE_HOME"):
+    if sqlite_override(profile):
         raise ValueError("检测到 CODEX_SQLITE_HOME 覆盖。为防止使用错误的会话库，请在原 CLI 中继续。")
     if profile.managed and database_dir(profile).resolve() != profile.home.resolve():
         raise ValueError("独立账号配置了外部 sqlite_home。为防止混用历史，请先恢复独立目录。")
@@ -144,7 +143,9 @@ def change_login(profile, login, cancel=None, timeout=300, *, confirmed_default=
     if not profile.managed:
         if profile.kind != "default" or profile.key != "default" or login is not False:
             raise ValueError("仅可在独立账号中登录。只读来源不能更改登录状态。")
-        if confirmed_default != profile.home.resolve() or profile.home != codex_home():
+        expected = Path.home() / ".codex" if profile.inherited_home else codex_home()
+        if (confirmed_default != profile.home.resolve() or profile.home != expected
+                or (profile.inherited_home and profile.inherited_home != codex_home())):
             raise ValueError("默认 CLI 目录未确认或已变化，请重新核对后再退出。")
     _validate(profile)
     if not isinstance(method, LoginMethod) or (not login and method != LoginMethod.BROWSER):

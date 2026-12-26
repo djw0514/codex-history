@@ -288,16 +288,20 @@ class Library(Isolated):
         self.reg.link(self.dest, self.key)
         self.reg.annotate(self.ident, note="different default thread")
         saved = self.reg.file.read_bytes()
-        with patch.dict(os.environ, CODEX_HOME=str(self.a.home)):
+        (self.temp / ".codex").mkdir()
+        create_session(self.temp / ".codex", self.project, self.ident, "Default", "answer default")
+        with patch.dict(os.environ, CODEX_HOME=str(self.a.home)), patch.object(Path, "home", return_value=self.temp):
             reg = Registry(self.reg.root)
-            self.assertEqual(reg.current, self.a)
-            self.assertEqual(reg.sources, (self.a, self.b))
+            self.assertEqual(reg.current, reg.default)
+            self.assertEqual(reg.default.home, self.temp / ".codex")
+            self.assertEqual(reg.sources, (reg.default, self.a, self.b))
             self.assertEqual(reg.file.read_bytes(), saved)
             for sources in (reg.profiles.values(), reversed(tuple(reg.profiles.values()))):
                 rows, warnings = storage.catalog(sources)
                 self.assertFalse(warnings)
-                self.assertEqual(set(rows), {self.key, self.dest})
+                self.assertEqual(set(rows), {self.ident, self.key, self.dest})
                 view = runtime.decorate(rows, reg, {self.a.key: self.who})
+                self.assertEqual(view[self.ident]["refs"]["note"], "different default thread")
                 self.assertEqual(view[self.key]["profile"], self.a)
                 self.assertTrue(view[self.key]["refs"]["star"])
                 self.assertEqual(view[self.key]["refs"]["note"], "important")
@@ -307,9 +311,11 @@ class Library(Isolated):
             lock.touch()
             with patch("codex_history.runtime.is_locked", return_value=True):
                 self.assertEqual(runtime.scan(reg.profiles.values())[1], {self.key})
+            reg.select(self.a.key)
             reg.rename(self.a.key, "updated")
             self.assertEqual(reg.current.name, "updated")
             reg.annotate(reg.current.row_key(self.ident), pin=True)
+            reg.select("default")
         normal = Registry(self.reg.root, self.home)
         self.assertEqual(normal.current, normal.default)
         self.assertTrue(normal.notes[self.key]["pin"])
@@ -317,6 +323,37 @@ class Library(Isolated):
         reg.remove(self.a.key)
         self.assertEqual(reg.current, reg.default)
         self.assertIn(reg.default, reg.sources)
+
+    def test_managed_terminal_keeps_three_independent_accounts(self):
+        from codex_history.fingerprints import Store
+        home = self.temp / ".codex"
+        home.mkdir()
+        self.reg.select(self.b.key)
+        with patch.dict(os.environ, CODEX_HOME=str(self.a.home), CODEX_SQLITE_HOME=str(self.a.home)), \
+                patch.object(Path, "home", return_value=self.temp):
+            self.reg = Registry(self.reg.root)
+            default = self.reg.default
+            self.assertEqual(storage.database_dir(default), home)
+            self.assertEqual(len({Store.key(p) for p in self.reg.sources}), 3)
+            root, app = self.window()
+            self.assertEqual(app.executors, [default, self.a, self.b])
+            self.assertEqual(app.active.get(), self.b.name)
+            manager = dialogs.AccountManager(app)
+            self.assertEqual(len(manager.tree.get_children()), 3)
+            manager.close()
+            with patch.object(accounts, "find_cli", return_value=["cli.exe"]), \
+                    patch.object(accounts, "spawn_cli") as spawn:
+                spawn.return_value.wait.return_value = 0
+                accounts.change_login(default, False, confirmed_default=home.resolve())
+                env = spawn.call_args.kwargs["env"]
+                self.assertEqual(env["CODEX_HOME"], str(home))
+                self.assertNotIn("CODEX_SQLITE_HOME", env)
+                with patch.dict(os.environ, CODEX_HOME=str(self.b.home)), self.assertRaises(ValueError):
+                    accounts.change_login(default, False, confirmed_default=home.resolve())
+                spawn.assert_called_once()
+
+    def test_custom_cli_directory_remains_default(self):
+        self.assertEqual(Registry(self.reg.root).default.home, self.home)
 
     def test_overlapping_home_uses_one_account_for_checks_and_handoff(self):
         self.fixtures()

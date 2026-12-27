@@ -7,7 +7,8 @@ import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
-from .accounts import LoginMethod, cancellable_login, change_login, inspect_account
+from .accounts import LoginMethod, cancellable_login, change_login, inspect_account, model_choices
+from .config_edit import model_setting, set_model
 from .continuity import transcript, summarize, last_rounds, trim, estimate, validate_text, budget
 from .details import inspect_items
 from .network import diagnose, system_proxy
@@ -135,6 +136,69 @@ def login_dialog(manager, profile=None):
     return result
 
 
+FOLLOW_CLI = "跟随 CLI"
+
+
+def model_label(profile):
+    if not profile.runnable:
+        return "—"
+    try:
+        return model_setting(profile)[1] or FOLLOW_CLI
+    except (OSError, ValueError, RuntimeError):
+        return "配置不可用"
+
+
+def model_dialog(manager, profile, original, current):
+    """Keep the account and configuration snapshot fixed while the picker is open."""
+    win = modal(manager.win, "默认模型 · " + profile.name)
+    px = manager.app.px
+    body = tk.Frame(win, bg=BG, padx=px(20), pady=px(16))
+    body.pack(fill="both", expand=True)
+
+    def label(text, color=SUB):
+        item = tk.Label(body, text=text, bg=BG, fg=color, font=(FONT, 10),
+                        anchor="w", justify="left", wraplength=px(450))
+        item.pack(fill="x", pady=(0, px(6)))
+        return item
+
+    label(f"「{profile.name}」的新会话默认模型", FG)
+    picker = ttk.Combobox(body, font=(FONT, 10), width=46, values=[FOLLOW_CLI])
+    picker.set(current or FOLLOW_CLI)
+    picker.pack(fill="x", pady=(0, px(6)))
+    status = label("正在读取此账号的模型列表，也可直接输入模型 ID。")
+    label("选择“跟随 CLI”可移除账号指定的模型。项目或命名配置可以覆盖此设置，已打开的终端不会切换模型。")
+    label(f"保存位置　{profile.home / 'config.toml'}")
+    bar = tk.Frame(body, bg=BG)
+    bar.pack(fill="x", pady=(px(10), 0))
+
+    def loaded(result, error):
+        if not win.winfo_exists():
+            return
+        choices, source = result if not error else ((), "")
+        picker.configure(values=[FOLLOW_CLI, *choices])
+        status.config(text=(f"来自此账号的{source}，也可输入自定义模型 ID。" if choices
+                            else "未取得模型列表，可输入模型 ID 或选择跟随 CLI。"))
+
+    def save(*_):
+        value = picker.get().strip()
+        try:
+            set_model(profile, None if value == FOLLOW_CLI else value, expected=original)
+        except (OSError, ValueError, RuntimeError) as exc:
+            messagebox.showerror("模型设置未保存", str(exc), parent=win)
+            return
+        win.destroy()
+
+    button(bar, "保存", save, True).pack(side="right")
+    button(bar, "取消", win.destroy).pack(side="right", padx=px(8))
+    picker.bind("<Return>", save)
+    win.bind("<Escape>", lambda _: win.destroy())
+    apply_theme(win, manager.registry.prefs["dark"])
+    picker.focus_set()
+    manager.app.background(lambda: model_choices(profile), loaded)
+    manager.win.wait_window(win)
+    manager.win.grab_set()
+
+
 class AccountManager:
     def __init__(self, app):
         self.app = app
@@ -152,12 +216,15 @@ class AccountManager:
         button(top, "接入历史目录", self.attach).pack(side="right", padx=8)
         button(top, "恢复账号", self.restore).pack(side="right")
         button(top, "扫描目录", self.scan).pack(side="right", padx=8)
+        self.model_btn = button(top, "设置默认模型", self.choose_model)
+        self.model_btn.pack(side="left", padx=12)
         box = tk.Frame(self.win, bg="white")
         box.pack(fill="both", expand=True, padx=16)
-        self.tree = ttk.Treeview(box, columns=("name", "type", "state", "time"),
+        self.tree = ttk.Treeview(box, columns=("name", "type", "model", "state", "time"),
                                  show="headings", selectmode="browse", height=5)
-        for col, label, width in (("name", "名称", 180), ("type", "用途", 105),
-                                  ("state", "登录状态与额度", 395), ("time", "最近检查", 128)):
+        for col, label, width in (("name", "名称", 140), ("type", "用途", 80),
+                                  ("model", "默认模型", 145), ("state", "登录状态与额度", 315),
+                                  ("time", "最近检查", 128)):
             self.tree.heading(col, text=label, anchor="w")
             self.tree.column(col, width=app.px(width), anchor="w")
         scroll = Scrollbar(box, command=self.tree.yview)
@@ -197,6 +264,22 @@ class AccountManager:
         if not self.busy or self.testing:
             self.app.manager = None
             self.win.destroy()
+
+    def choose_model(self):
+        p = self.selected
+        if not p or not p.runnable or self.busy or self.registry.read_only:
+            return
+        try:
+            original, current = model_setting(p)
+        except (OSError, ValueError, RuntimeError) as exc:
+            messagebox.showerror("无法读取模型设置", str(exc), parent=self.win)
+            return
+        self._begin(p, "正在设置默认模型…")
+        try:
+            model_dialog(self, p, original, current)
+        finally:
+            self.busy = False
+            self.refresh(p.key)
 
     def fingerprint_controls(self):
         row = tk.Frame(self.win, bg=BG)
@@ -372,7 +455,7 @@ class AccountManager:
         for p in self.registry.sources:
             state = self.app.status_for(p) if p.runnable else "只读，不管理登录"
             name = ("✓  " if p == self.registry.current else "") + p.name
-            self.tree.insert("", "end", iid=p.key, values=(name, kinds[p.kind], state,
+            self.tree.insert("", "end", iid=p.key, values=(name, kinds[p.kind], model_label(p), state,
                                                            self.app.checked.get(p.key, "—")))
         self.tree.selection_set(key)
         self.tree.see(key)
@@ -394,6 +477,7 @@ class AccountManager:
             "history": "仅汇总本地历史。选中会话后可用其他已登录账号接手项目。",
         }
         can_edit = p.managed and not self.registry.read_only
+        self.model_btn.config(state="normal" if p.runnable and not self.registry.read_only else "disabled")
         self.system.config(text="Windows　" + system_proxy()[0])
         self.proxy.set(False)
         if p.runnable:
@@ -431,6 +515,7 @@ class AccountManager:
 
     def _begin(self, profile, text):
         self.busy = True
+        self.model_btn.config(state="disabled")
         self.sandbox_picker.config(state="disabled")
         self.daily_btn.config(state="disabled")
         self.fingerprint_btn.config(state="disabled")

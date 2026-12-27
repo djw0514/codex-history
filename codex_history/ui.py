@@ -19,7 +19,7 @@ from .theme import markdown, LINE, MUTED, SOFT, style_color
 from .widgets import Action, NavItem, ICONS, logo, divider, hint, icon_button, Scrollbar, folder_icon
 from .session_list import SessionList
 from .storage import TextCache
-from .dialogs import BG, FG, SUB, KEY, FONT, AccountManager, button, review_handoff
+from .dialogs import BG, FG, SUB, KEY, FONT, AccountManager, button, model_label, review_handoff
 from .profiles import Registry
 from .storage import KINDS, catalog, preview, search_catalog
 from .terminal import new_console, resume_command
@@ -901,7 +901,7 @@ class Browser(Monitor):
 
         def start(identity):
             if messagebox.askokcancel(
-                "新建会话", f"使用账号　{p.name} · {identity.label}\n项目目录　{folder}\n\n"
+                "新建会话", f"使用账号　{p.name} · {identity.label}\n账号默认模型　{model_label(p)}\n项目目录　{folder}\n\n"
                 "将打开独立终端，不带入原对话。", parent=self.root
             ) and self.guard(folder):
                 self.launch_terminal(None, folder, p)

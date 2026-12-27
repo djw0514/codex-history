@@ -333,15 +333,8 @@ class Server:
             raise ValueError("额度与登录账号不一致，请重新核对。")
         capacity = config.get("model_context_window")
         if not capacity and model:
-            path = self.profile.home / "models_cache.json"
-            try:
-                if path.stat().st_size < 10_000_000:
-                    for entry in json.loads(path.read_bytes()).get("models", []):
-                        if entry.get("slug") == model:
-                            capacity = entry.get("context_window")
-                            break
-            except (OSError, ValueError, TypeError, AttributeError):
-                pass
+            capacity = next((entry.get("context_window") for entry in cached_models(self.profile)
+                             if entry.get("slug") == model), None)
         main = limits.get("rateLimits")
         plan = main.get("planType") if isinstance(main, dict) else None
         return replace(identity, account_id=identity.account_id or str(acct or ""),
@@ -370,6 +363,55 @@ class Server:
 def inspect_account(profile, folder=None):
     with Server(profile) as server:
         return server.identity(folder)
+
+
+def cached_models(profile):
+    path = profile.home / "models_cache.json"
+    try:
+        if path.stat().st_size < 10_000_000:
+            entries = json.loads(path.read_bytes()).get("models")
+            if isinstance(entries, list):
+                return [entry for entry in entries if isinstance(entry, dict)]
+    except (OSError, ValueError, AttributeError, RecursionError):
+        pass
+    return []
+
+
+def model_choices(profile):
+    """Ask this account's CLI for selectable IDs without starting a model turn."""
+    if not profile.runnable:
+        raise ValueError("只读来源不能选择模型。")
+    ids = {}
+    try:
+        with Server(profile) as server:
+            params = {"limit": 100}
+            seen = set()
+            while True:
+                page = server.call("model/list", params, timeout=10)
+                rows = page.get("data")
+                if not isinstance(rows, list):
+                    break
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("hidden"):
+                        continue
+                    name = row.get("model") or row.get("id")
+                    if isinstance(name, str) and name.strip() and name.isprintable():
+                        ids[name] = None
+                cursor = page.get("nextCursor")
+                if not isinstance(cursor, str) or not cursor or cursor in seen or len(seen) >= 20:
+                    break
+                seen.add(cursor)
+                params = {"limit": 100, "cursor": cursor}
+    except (OSError, ValueError):
+        pass
+    if ids:
+        return tuple(ids), "CLI"
+    for row in cached_models(profile):
+        name = row.get("slug")
+        if (row.get("visibility", "list") == "list" and not row.get("hidden")
+                and isinstance(name, str) and name.strip() and name.isprintable()):
+            ids[name] = None
+    return tuple(ids), "缓存"
 
 
 def handoff(profile, expected, folder, text):

@@ -20,7 +20,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from codex_history import accounts, locations, profiles, runtime, sandbox, storage, terminal
+from codex_history import accounts, config_edit, locations, profiles, runtime, sandbox, storage, terminal
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -32,6 +32,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         data = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.received_model = json.loads(data)["model"]
         if b"allow-history-772" not in data or b"omit-history-773" in data:
             self.server.rejected.set()
             self.send_error(400)
@@ -113,7 +114,11 @@ def exercise(base, service, other):
             active.append(profile)
         first, second = accounts.inspect_account(a), accounts.inspect_account(b)
         assert first.method == second.method == "apiKey"
-        assert accounts.inspect_account(b, project).model == "gpt-5"
+        raw, current = config_edit.model_setting(b)
+        assert current == "gpt-5"
+        config_edit.set_model(b, "gpt-5-mini", expected=raw)
+        assert accounts.inspect_account(a, project).model == "gpt-5"
+        assert accounts.inspect_account(b, project).model == "gpt-5-mini"
         print("Verified isolated API key logins and model selection through the application.")
         blank = accounts.handoff(b, second, project, "")
         with accounts.Server(b) as cli:
@@ -147,6 +152,7 @@ def exercise(base, service, other):
             else:
                 raise AssertionError("Missing local response")
         assert service.approved.is_set() and not service.rejected.is_set()
+        assert service.received_model == "gpt-5-mini", service.received_model
         print("Approved text received over loopback. Omitted text absent. Local response stored.")
         extra = accounts.handoff(b, second, project, "after relocation")
         restored = locations.relocate(b, "sessions", None)

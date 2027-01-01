@@ -33,6 +33,12 @@ class Monitor:
         if (self.registry.read_only or not profile.runnable or key in self.probes
                 or profile not in self.registry.sources or (self.manager and self.manager.busy)):
             return
+        try:
+            self.registry.require_registered(profile)
+        except (OSError, ValueError, RuntimeError):
+            self.probe_notes[key] = "账号登记已改变或不可用，已暂停检测。"
+            self.refresh_fingerprint(key)
+            return
         probe = self.probes[key] = Probe(profile, automatic)
         self.probe_notes.pop(key, None)
         self.refresh_fingerprint(key)
@@ -49,6 +55,8 @@ class Monitor:
 
     def poll_fingerprints(self, now):
         if not self.live or self.registry.read_only:
+            return
+        if not self.sync_registry():
             return
         if self.probes:
             for key in self.probes:
@@ -71,6 +79,45 @@ class Monitor:
                     break
             except (OSError, sqlite3.Error):
                 self.probe_notes[key] = "无法读取本机指纹记录，已暂停检测。"
+
+    def sync_registry(self):
+        """Never apply a new account selection underneath a confirmation dialog."""
+        try:
+            updated = self.registry.newer()
+        except (OSError, ValueError, RuntimeError):
+            self.status.config(text="账号登记暂不可用，已暂停自动检测。")
+            return False
+        for probe in self.probes.values():
+            if probe.profile not in (updated or self.registry).sources:
+                probe.stop()
+        if updated is None:
+            return True
+        manager = self.manager
+        grab = self.root.tk.call("grab", "current", self.root)
+        if self.busy or (manager and manager.busy) or (grab and (not manager or str(grab) != str(manager.win))):
+            return False
+        for profile in self.registry.sources:
+            if profile not in updated.sources:
+                key = profile.key
+                self.invalidate(key)
+                for cache in (self.identities, self.alerts, self.checked, self.probe_notes,
+                              self.probe_due, self.sandbox_states, self.sandbox_checks):
+                    cache.pop(key, None)
+        old_prefs = self.registry.prefs
+        self.registry = updated
+        self.update_profiles()
+        if old_prefs != updated.prefs:
+            self.reconfigure()
+        if manager:
+            selected = manager.selected
+            manager.registry = updated
+            manager.proxy_new.set(updated.prefs["proxy_new"])
+            manager.refresh(selected.key if selected in updated.sources else updated.current.key)
+        self.catalog_ready = False
+        self.reload()
+        self.background(updated.discover, self.show_retained)
+        self.account_due = 0
+        return True
 
     def reconfigure(self):
         self.dark = self.registry.prefs["dark"]

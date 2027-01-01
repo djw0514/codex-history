@@ -6,6 +6,7 @@ from tkinter import ttk, filedialog, messagebox
 
 from . import __version__, archives, locations
 from .details import inspect_items
+from .storage import catalog
 from .dialogs import modal, button, BG, SUB, FG, KEY, FONT
 from .theme import apply_theme
 
@@ -298,16 +299,27 @@ def settings(app):
     bar.pack(fill="x", padx=16, pady=14)
 
     def do_backup():
-        if app.warnings and not messagebox.askokcancel(
-                "部分来源不可用", "只能备份当前可读取的来源。仍要继续吗？\n" + app.warning, parent=win):
+        if not app.catalog_ready or app.busy:
             return
         file = filedialog.asksaveasfilename(parent=win, defaultextension=".zip",
                                             filetypes=[("Codex History 备份", "*.zip")])
-        if file:
-            win.destroy()
-            rows = app.data
-            app.task("正在生成本机备份…", lambda: archives.backup(app.registry, rows, file),
+        if not file:
+            return
+        win.destroy()
+        registry = app.registry
+
+        def scanned(result):
+            rows, warnings = result
+            if registry.unavailable:
+                warnings.append("部分来源的登记异常。")
+            if warnings and not messagebox.askokcancel(
+                    "部分来源不可用", "只能备份当前可读取的来源。仍要继续吗？\n" + "\n".join(warnings),
+                    parent=app.root, default="cancel"):
+                return
+            app.task("正在生成并校验本机备份…", lambda: archives.backup(registry, rows, file),
                      lambda n: messagebox.showinfo("备份完成", f"已备份 {n} 条记录。\n{file}", parent=app.root))
+
+        app.task("正在重新核对备份来源…", lambda: catalog(registry.sources), scanned)
 
     def do_restore():
         file = filedialog.askopenfilename(parent=win, filetypes=[("Codex History 备份", "*.zip")])
@@ -331,7 +343,11 @@ def settings(app):
 
         app.task("正在校验并导入备份…", lambda: archives.restore(app.registry, file, answer), finished)
 
-    button(bar, "备份到 ZIP", do_backup).pack(side="left")
+    backup_btn = button(bar, "备份到 ZIP", do_backup)
+    backup_btn.pack(side="left")
+    if not app.catalog_ready:
+        backup_btn.config(state="disabled")
+        heading(win, "历史尚未加载完成，请返回主窗口，待加载完成后再打开设置备份。", True)
     button(bar, "恢复备份", do_restore).pack(side="left", padx=8)
     if not app.registry.read_only:
         button(bar, "存储位置", lambda: storage_settings(app, win)).pack(side="left")

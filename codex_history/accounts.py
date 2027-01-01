@@ -168,6 +168,7 @@ def change_login(profile, login, cancel=None, timeout=300, *, confirmed_default=
         streams = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if method == LoginMethod.API_KEY:
             allow_api_login(profile)
+    profile.check_home()
     process = spawn_cli(args, env=child_env(profile.home), cwd=Path.home(),
                         creationflags=flags, **streams)
     end = time.monotonic() + (timeout if login else 30)
@@ -319,13 +320,17 @@ class Server:
         if folder:
             config = self.optional("config/read", {"includeLayers": False,
                                                    "cwd": str(folder)}).get("config")
-        config = config if isinstance(config, dict) else {}
+        # A missing response is not evidence that the user chose the CLI default.
+        known = isinstance(config, dict)
+        config = config if known else {}
         model = config.get("model")
-        if folder and not model:
+        if folder and known and model is None:
             models = self.optional("model/list", {}).get("data")
             if isinstance(models, list):
                 model = next((m.get("model") for m in models if isinstance(m, dict)
                               and m.get("isDefault") is True), None)
+        if not isinstance(model, str) or not model.strip():
+            model = ""
         if read() != identity:
             raise ValueError("检查期间登录身份发生变化，请重新检查。")
         acct = limits.get("accountId")

@@ -3,6 +3,7 @@
 from datetime import datetime
 from html import escape
 import json
+import shutil
 import sqlite3
 from pathlib import Path
 from uuid import uuid4
@@ -15,6 +16,13 @@ from .storage import KINDS, UID, preview, project_key
 
 FORMAT = "codex-history-visible-v1"
 MAX_ENTRY = 64 * 1024 * 1024
+MAX_SESSIONS = 100_000
+MAX_TOTAL = 4 * 1024**3
+
+
+def _check_limits(count, size):
+    if count > MAX_SESSIONS or size > MAX_TOTAL:
+        raise ValueError("备份超过恢复限制（10 万条会话，解压后共 4 GiB）。")
 
 
 def _safe(value):
@@ -62,16 +70,33 @@ def export_session(record, path):
     target.write_text(output, encoding="utf8")
 
 
+def _keep_previous(target):
+    previous = target.with_name(f"{target.stem}.previous-{uuid4().hex[:12]}.zip")
+    pending = previous.with_suffix(".tmp")
+    with target.open("rb") as src:
+        dst = pending.open("xb")
+        try:
+            with dst:
+                shutil.copyfileobj(src, dst)
+            pending.rename(previous)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
 def backup(registry, rows, target):
     """Serialize allowlisted fields only. Never recursively copy a CLI home."""
     target = Path(target)
     if target.suffix.lower() != ".zip":
         raise ValueError("备份文件扩展名应为 .zip。")
+    _check_limits(len(rows), 0)
+    if not rows and target.exists():
+        raise ValueError("当前没有可备份的会话，未覆盖已有文件。")
     tmp = target.with_name(f"backup-{uuid4().hex}.tmp")
     manifest = dict(format=FORMAT, prefs=registry.prefs, projects=registry.projects,
                     links=registry.links, notes=registry.notes, rows={},
                     sources={key: p.name for key, p in registry.profiles.items()})
     skipped = []
+    total = 0
     try:
         with ZipFile(tmp, "x", compression=ZIP_DEFLATED) as archive:
             for key, record in rows.items():
@@ -83,6 +108,8 @@ def backup(registry, rows, target):
                 if len(raw) > MAX_ENTRY:
                     skipped.append(key)
                     continue
+                total += len(raw)
+                _check_limits(len(rows), total)
                 item = {k: record[k] for k in ("title", "created", "updated", "kind", "owner", "archived")}
                 item["cwd"] = record.get("original", record["cwd"])
                 manifest["rows"][key] = item
@@ -90,11 +117,21 @@ def backup(registry, rows, target):
             data = _json(_safe(manifest))
             if len(data) > MAX_ENTRY:
                 raise ValueError("备份目录超出大小限制。")
+            _check_limits(len(rows), total + len(data))
             archive.writestr("index.json", data)
         if skipped:
             examples = "、".join(key.rsplit("/", 1)[-1] for key in skipped[:3])
             raise ValueError(f"{len(skipped)} 条会话无法完整备份，未覆盖已有文件。"
                              f"请检查损坏或过大的记录。\n会话 ID（最多显示 3 条）　{examples}")
+        # Re-open the finished ZIP through exactly the same validator as restore.
+        with ZipFile(tmp) as archive:
+            _validate_archive(archive)
+        if not registry.read_only and registry.newer() is not None:
+            raise ValueError("备份期间账号登记已改变，请刷新后重试，未覆盖已有文件。")
+        if target.exists():
+            if not rows:
+                raise ValueError("空备份不能覆盖已有文件。")
+            _keep_previous(target)
         tmp.replace(target)
         return len(manifest["rows"])
     finally:
@@ -149,28 +186,35 @@ def archived_rows(profile):
     return records
 
 
+def _validate_archive(archive):
+    entries = archive.infolist()
+    _check_limits(len(entries) - 1, sum(x.file_size for x in entries))
+    if any(x.file_size > MAX_ENTRY for x in entries):
+        raise ValueError("备份超过安全读取限制。")
+    manifest = json.loads(archive.read("index.json"))
+    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
+        raise ValueError("不是支持的 Codex History 备份。")
+    rows = manifest.get("rows")
+    if not isinstance(rows, dict):
+        raise ValueError("备份目录无效。")
+    expected = {"index.json"} | {f"history/{key}.json" for key in rows}
+    if (len(entries) != len(expected) or set(archive.namelist()) != expected
+            or not all(_row_key(k) and not k.startswith("/") for k in rows)):
+        raise ValueError("备份包含重复、缺失或意外的条目。")
+    for key, item in rows.items():
+        _check_meta(item)
+        _validated_entry(json.loads(archive.read(f"history/{key}.json")))
+    return manifest
+
+
 def restore(registry, file, settings=True):
     """Validate the complete archive before importing into fresh, non-executable directories."""
     profiles, notes = dict(registry.profiles), dict(registry.notes)
     projects, prefs, links = dict(registry.projects), dict(registry.prefs), dict(registry.links)
     mapped, groups = {}, {}
     with ZipFile(file, "r") as archive:
-        entries = archive.infolist()
-        if len(entries) > 100001 or any(x.file_size > MAX_ENTRY for x in entries) or (
-            sum(x.file_size for x in entries) > 4 * 1024**3
-        ):
-            raise ValueError("备份超过安全读取限制。")
-        manifest = json.loads(archive.read("index.json"))
-        if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
-            raise ValueError("不是支持的 Codex History 备份。")
+        manifest = _validate_archive(archive)
         rows = manifest["rows"]
-        expected = {"index.json"} | {f"history/{key}.json" for key in rows}
-        if (len(entries) != len(expected) or set(archive.namelist()) != expected
-                or not all(_row_key(k) and not k.startswith("/") for k in rows)):
-            raise ValueError("备份包含重复、缺失或意外的条目。")
-        for key, item in rows.items():
-            _check_meta(item)
-            _validated_entry(json.loads(archive.read(f"history/{key}.json")))
         for key, item in rows.items():
             old, _, ident = key.rpartition("/")
             source = old or "default"

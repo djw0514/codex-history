@@ -205,37 +205,61 @@ def project_key(cwd):
     return os.path.normcase(os.path.normpath(cwd)) if cwd else ""
 
 
-def _events(path, ident):
+def _events(path, ident, *, strict=False):
+    verified = False
     with path.open("rb") as stream:
         for line in stream:
+            if not line.strip():
+                continue
             try:
                 event = json.loads(line)
             except (ValueError, RecursionError):
+                event = None
+            if not (isinstance(event, dict) and isinstance(event.get("payload"), dict)
+                    and isinstance(event.get("type"), str)):
+                if strict or not verified:
+                    raise ValueError("会话文件损坏或未写完。")
                 continue
-            if isinstance(event, dict) and isinstance(event.get("payload"), dict):
-                if event.get("type") == "session_meta" and event["payload"].get("id") != ident:
+            if event["type"] == "session_meta":
+                if event["payload"].get("id") != ident:
                     raise ValueError("会话文件编号不匹配")
-                yield event.get("type"), event["payload"]
+                verified = True
+            if not verified:
+                raise ValueError("会话文件缺少元数据")
+            yield event["type"], event["payload"]
+    if not verified:
+        raise ValueError("会话文件缺少元数据")
 
 
-def _legacy_messages(path, ident):
+def _legacy_messages(path, ident, *, strict=False):
     # Use visible events where available. Do not expose system prompts or tool output.
     have_events = False
-    for kind, payload in _events(path, ident):
+    for kind, payload in _events(path, ident, strict=strict):
         if kind != "event_msg":
             continue
         who = {"user_message": "你", "agent_message": "Codex"}.get(str(payload.get("type")))
         text = payload.get("message")
+        if strict and who and not isinstance(text, str):
+            raise ValueError("会话消息缺少正文。")
+        if who == "你" and isinstance(text, str):
+            # Mirror decode_message without serializing image URLs or local paths.
+            images = sum(len(v) for v in (payload.get("images"), payload.get("local_images"))
+                         if isinstance(v, list))
+            text = "［图片附件］" * images + text
         if who and isinstance(text, str) and text.strip():
             have_events = True
             yield who, text.strip()
     if have_events:
         return
-    for kind, payload in _events(path, ident):
+    for kind, payload in _events(path, ident, strict=strict):
         if kind != "response_item" or payload.get("type") != "message":
             continue
         who = {"user": "你", "assistant": "Codex"}.get(str(payload.get("role")))
         content = payload.get("content")
+        if strict and who and (not isinstance(content, list) or any(
+                not isinstance(p, dict) or (p.get("type") in ("input_text", "output_text", "text")
+                                            and not isinstance(p.get("text"), str)) for p in content)):
+            raise ValueError("会话消息格式有误。")
         if not who or not isinstance(content, list):
             continue
         text = "\n".join(p["text"] for p in content if isinstance(p, dict)
@@ -276,13 +300,16 @@ def rollout_folders(profile):
             yield folder, name == "archived_sessions"
 
 
-def _rollouts(profile):
+def _rollouts(profile, indexed):
     for folder, archived in rollout_folders(profile):
         root = folder.resolve()
         for path in folder.rglob("rollout-*.jsonl"):
             ident = path.stem[-36:]
             try:
-                if UID.fullmatch(ident) and path.resolve().is_relative_to(root) and path.stat().st_size:
+                # Unknown empty files are not sessions. An indexed file truncated
+                # to zero, however, must still reach the strict backup reader.
+                if (UID.fullmatch(ident) and path.resolve().is_relative_to(root)
+                        and (path.stat().st_size or ident in indexed)):
                     yield ident, path, archived
             except FileNotFoundError:  # A running CLI may archive a file during refresh.
                 continue
@@ -347,7 +374,7 @@ def catalog(profiles):
                 warnings.append(f"{profile.name} 的索引无法读取，尝试会话文件")
                 items = {}
             missing = 0
-            for ident, path, archived in _rollouts(profile):
+            for ident, path, archived in _rollouts(profile, items):
                 if ident not in items:
                     try:
                         items[ident] = _legacy_record(path, ident, archived)
@@ -376,11 +403,18 @@ def catalog(profiles):
     return dict(sorted(records.items(), key=lambda kv: -kv[1]["updated"])), warnings
 
 
-def _history_messages(record):
+def _covers(longer, shorter):
+    """Each row, including a damaged one, needs its own ordered match."""
+    remaining = iter(longer)
+    return all(any(row == _UNREADABLE_MESSAGE or row == item for item in remaining)
+               for row in shorter)
+
+
+def _history_messages(record, *, strict=False):
     path = record.get("file")
     ident = record["id"]
     if record.get("legacy"):
-        return _legacy_messages(path, ident)
+        return _legacy_messages(path, ident, strict=strict)
     rows = messages(ident, record["dbdir"])
     if not path:
         return rows
@@ -391,25 +425,22 @@ def _history_messages(record):
     try:
         indexed.extend(rows)
     except FileNotFoundError:
-        return _legacy_messages(path, ident)
+        return _legacy_messages(path, ident, strict=strict)
     except (OSError, sqlite3.Error):
         indexed.append(_UNREADABLE_MESSAGE)
-    if not indexed:
-        return _legacy_messages(path, ident)
-    if _UNREADABLE_MESSAGE not in indexed:
-        return indexed
-
     try:
-        recovered = list(_legacy_messages(path, ident))
+        recovered = list(_legacy_messages(path, ident, strict=strict))
     except (OSError, ValueError):
+        if strict or not indexed:
+            raise
         return indexed
-    # A stale or shorter rollout must not replace valid SQLite messages.
-    # Each damaged row also needs at least one visible replacement.
-    remaining = iter(recovered)
-    for row in indexed:
-        if not any(row == _UNREADABLE_MESSAGE or row == item for item in remaining):
-            return indexed
-    return recovered
+    # A valid SQLite prefix can still be missing the latest turns. Never merge
+    # conflicting transcripts by concatenation or by message count alone.
+    if len(recovered) >= len(indexed) and _covers(recovered, indexed):
+        return recovered
+    if strict and (_UNREADABLE_MESSAGE in indexed or not _covers(indexed, recovered)):
+        raise ValueError("数据库和会话文件正文不一致，无法确认完整性。")
+    return indexed
 
 
 def preview(record, *, require_complete=False):
@@ -418,7 +449,7 @@ def preview(record, *, require_complete=False):
         for who, message in read_entry(record)["messages"]:
             yield who, message
         return
-    for who, text in _history_messages(record):
+    for who, text in _history_messages(record, strict=require_complete):
         if require_complete and who not in ("你", "Codex"):
             raise ValueError("会话正文不完整，无法从本地会话文件恢复全部消息。")
         yield who, redact(text)

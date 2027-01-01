@@ -328,12 +328,13 @@ class AccountManager:
         if not p or not p.runnable or self.busy or self.registry.read_only:
             return
         try:
+            self.registry.require_registered(p)
             self.app.fingerprint_store.enable(p, self.daily.get())
             self.app.probe_due.pop(p.key, None)
             probe = self.app.probes.get(p.key)
             if probe and probe.automatic and not self.daily.get():
                 probe.stop()
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
             messagebox.showerror("未能保存", "无法保存此账号的每日检测设置。", parent=self.win)
         self.show_fingerprint(p)
 

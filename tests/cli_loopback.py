@@ -20,7 +20,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from codex_history import accounts, config_edit, locations, profiles, runtime, sandbox, storage, terminal
+from codex_history import accounts, archives, config_edit, locations, profiles, runtime, sandbox, storage, terminal
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -164,6 +164,19 @@ def exercise(base, service, other):
         assert moved.active.resolve() == b.home / "sessions"
         moved.active.rmdir()
         print(f"CLI resumed sessions before and after moving {other.drive} -> {base.drive} and back.")
+        registry = profiles.Registry(base / "backup-registry", b.home)
+        rows, warnings = storage.catalog(registry.sources)
+        assert len(rows) == 3 and not warnings
+        backup = base / "fixture.zip"
+        assert archives.backup(registry, rows, backup) == len(rows)
+        assert archives.restore(registry, backup) == len(rows)
+        copies, warnings = storage.catalog([p for p in registry.sources if p.kind == "archive"])
+        assert len(copies) == len(rows) and not warnings
+        copy = next(r for r in copies.values() if r["id"] == target)
+        transcript = list(storage.preview(copy))
+        assert transcript == list(storage.preview(rows[target]))
+        assert any("Synthetic reply" in message for _, message in transcript)
+        print("Verified ZIP backup and restore of real CLI records with a simulated conversation.")
         # Exercise the application's confirmed logout against a disposable default CLI home.
         with patch.dict(os.environ, CODEX_HOME=str(a.home)):
             default = profiles.Registry(base / "logout-registry").default

@@ -51,6 +51,7 @@ class Browser(Monitor):
         self.sandbox_due = self.sandbox_epoch = 0
         self.index = TextCache()
         self.raw_rows = {}
+        self.catalog_ready = False
         self.dark = self.registry.prefs["dark"]
         self.data, self.current, self.pending = {}, None, None
         self.busy = False
@@ -588,6 +589,7 @@ class Browser(Monitor):
             done(catalog(profiles), None)
 
     def apply_catalog(self, result):
+        self.catalog_ready = True
         self.raw_rows, self.warnings = result
         if self.registry.unavailable:
             self.warnings = [f"{len(self.registry.unavailable)} 个来源的登记异常，原条目已保留", *self.warnings]
@@ -882,6 +884,7 @@ class Browser(Monitor):
         return True
 
     def launch_terminal(self, ident, folder, profile, key=None):
+        self.registry.require_registered(profile)
         process = new_console(ident, folder, profile.home)
         self.terminals.track(process, folder, key, profile.key)
         self.refresh_running()
@@ -937,6 +940,7 @@ class Browser(Monitor):
             if not self.guard(folder, key):
                 return
             if copy:
+                self.registry.require_registered(p)
                 command = resume_command(r["id"], folder, p.home)
                 self.root.clipboard_clear()
                 self.root.clipboard_append(command)

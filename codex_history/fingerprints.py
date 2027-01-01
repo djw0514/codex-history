@@ -251,11 +251,15 @@ class Probe:
             return ""
         with TemporaryDirectory(prefix="codex-history-probe-") as folder:
             try:
+                p.check_home()
                 identity = inspect_account(p, Path(folder))
+                p.check_home()
             except (OSError, ValueError):
                 return "无法核对登录，请先检查账号和 CLI。"
             if identity.method not in ("chatgpt", "apiKey"):
                 return "请登录支持的 Codex 账号后再检测。"
+            if not identity.model:
+                return "无法确认当前模型，未发起采样。请检查 CLI 配置后重试。"
             if identity.quota.blocked or any(w.used is not None and w.used >= 100 for w in identity.quota.windows):
                 return "账号额度受限，已跳过。"
             if self.cancelled.is_set():

@@ -4,11 +4,12 @@ import re
 
 
 TOKEN = re.compile(r"""(?ix)
-    \b(?:sk-[\w-]{12,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{4,})\b
+    (?a:(?<!\w)(?:sk-[\w-]{12,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{4,}))
+    |(?:proxy-)?authorization["']?\s*[:=]\s*["']?basic[ \t]+[a-z0-9+/=_-]+
     |(?:
         (?:access_token|refresh_token|id_token|api[_-]?key|password|token)["']?\s*[:=]\s*
         |--(?:password|api-key|token)[ \t]+
-        |\bbearer\s+
+        |(?a:\b)bearer\s+
     )
     (?:bearer\s+)?  # token=Bearer VALUE must consume the credential too.
     (?:

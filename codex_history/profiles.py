@@ -1,6 +1,6 @@
 """The local catalogue contains names, locations and thread references, never tokens."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -19,6 +19,7 @@ class Profile:
     home: Path
     kind: str
     inherited_home: Path | None = None
+    registry: "Registry | None" = field(default=None, compare=False, repr=False)
 
     @property
     def managed(self):
@@ -29,6 +30,8 @@ class Profile:
         return self.kind in ("default", "managed")
 
     def check_home(self):
+        if self.registry is not None:
+            self.registry.require_registered(self)
         if not self.home.is_dir():
             raise ValueError(f"{self.name} 的数据目录不可用，请检查路径。")
         if self.managed and self.home.resolve() != self.home.parent / self.key:
@@ -93,7 +96,9 @@ class Registry:
         self.data_root = self.root
         # Retain locations for removed profiles so they can be recovered after switching drives.
         self._locations = {}
-        self.default = Profile("default", "默认 CLI", default or codex_home(), "default")
+        self._explicit_default = default
+        self.default = Profile("default", "默认 CLI", default or codex_home(), "default", registry=self)
+        self._stamp = None
         self.profiles = {self.default.key: self.default}
         self._default_alias = None
         self.active = self.default.key
@@ -104,10 +109,16 @@ class Registry:
         self.read_only = fallback
         self.unavailable = []
         if fallback:
+            if default is None:
+                self._separate_default()
             return
         try:
-            self._saved = self.file.read_bytes()
+            with self.file.open("rb") as stream:
+                self._saved = stream.read()
+                self._stamp = self._signature(os.fstat(stream.fileno()))
         except FileNotFoundError:
+            if default is None:
+                self._separate_default()
             return
         try:
             cfg = json.loads(self._saved)
@@ -120,6 +131,8 @@ class Registry:
                 if not re.fullmatch("[a-f0-9]{32}", key):
                     raise ValueError()
                 self._locations[key] = local_folder(path)
+            if default is None:
+                self._separate_default()
             for row in cfg["profiles"]:
                 try:
                     key, kind = row["id"], row["kind"]
@@ -130,17 +143,11 @@ class Registry:
                     home = self._managed_home(key) if kind == "managed" else Path(row["path"])
                     if not home.is_absolute():
                         raise ValueError()
-                    self.profiles[key] = Profile(key, self._name(row["name"]), home, kind)
+                    self.profiles[key] = Profile(key, self._name(row["name"]), home, kind, registry=self)
                 except (ValueError, TypeError, KeyError, OSError):
                     if not recover:
                         raise
                     self.unavailable.append(row)
-            # An app launched inside a managed terminal inherits that account's
-            # environment. Keep its profile and expose the user's CLI separately.
-            if default is None and managed_default(self.profiles.values(), check_home_only=True):
-                self.default = Profile("default", "默认 CLI", Path.home() / ".codex",
-                                       "default", inherited_home=self.default.home)
-                self.profiles[self.default.key] = self.default
             self._default_alias = managed_default(self.profiles.values())
             if self.profiles.get(cfg["active"], self.default).runnable and cfg["active"] in self.profiles:
                 self.active = cfg["active"]
@@ -158,6 +165,45 @@ class Registry:
 
     def _managed_home(self, key):
         return self._locations.get(key, self.root) / "profiles" / key
+
+    def _separate_default(self):
+        # The directory survives removal. A terminal can keep inheriting it long
+        # after the corresponding entry has disappeared from accounts.json.
+        home = self.default.home
+        try:
+            home = home.resolve()
+        except (OSError, ValueError, RuntimeError):
+            pass
+        key = home.name.lower()
+        if (re.fullmatch("[a-f0-9]{32}", key) and home.parent.name.lower() == "profiles"
+                and (self._managed_home(key) in (home, self.default.home)
+                     or home.parent.parent == self.data_root or self.read_only)):
+            self.default = replace(self.default, home=Path.home() / ".codex", inherited_home=self.default.home)
+            self.profiles["default"] = self.default
+
+    @staticmethod
+    def _signature(info):
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
+    def newer(self):
+        """Load a replacement snapshot only when a different window has saved."""
+        try:
+            stamp = self._signature(self.file.stat())
+        except FileNotFoundError:
+            stamp = None
+        if stamp == self._stamp:
+            return None
+        if stamp is None:
+            raise ValueError("账号登记文件不见了，操作已暂停。")
+        updated = Registry(self.root, self._explicit_default, recover=True)
+        if updated._saved is None:
+            raise ValueError("读取账号登记失败，操作已暂停。")
+        return updated
+
+    def require_registered(self, profile):
+        latest = self.newer() or self
+        if self.read_only or profile not in latest.sources:
+            raise ValueError("账号已移除或登记已改变，请刷新后重试。")
 
     def set_data_root(self, path):
         if self.read_only:
@@ -235,7 +281,9 @@ class Registry:
                 existing = None
             if existing != self._saved:
                 raise ValueError("另一窗口已修改账号列表，请重新打开软件后再操作。")
+            stamp = self._signature(tmp.stat())
             tmp.replace(self.file)
+            self._stamp = stamp
         finally:
             tmp.unlink(missing_ok=True)
         self._saved = data
@@ -291,6 +339,7 @@ class Registry:
             raise ValueError("只能恢复本软件独立账号目录中未登记的账号。")
         profile = Profile(key, self._name(name), self._managed_home(key), "managed")
         profile.check_home()
+        profile = replace(profile, registry=self)
         self._save({**self.profiles, key: profile}, self.active, self.links)
         return profile
 
@@ -309,7 +358,7 @@ class Registry:
         with (home / "config.toml").open("x", encoding="utf8") as config:
             config.write('cli_auth_credentials_store = "auto"\n\n')
             config.write(feature_table(self.prefs["proxy_new"]))
-        profile = Profile(key, name, home, "managed")
+        profile = Profile(key, name, home, "managed", registry=self)
         self._save({**self.profiles, key: profile}, self.active, self.links)
         return profile
 
@@ -326,7 +375,7 @@ class Registry:
         p = self.profiles[key]
         if p == self.default:
             raise ValueError("默认 CLI 名称不可修改。")
-        profile = Profile(key, self._name(name, key), p.home, p.kind)
+        profile = replace(p, name=self._name(name, key))
         self._save({**self.profiles, key: profile}, self.active, self.links)
 
     def select(self, key):
